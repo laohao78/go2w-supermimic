@@ -17,11 +17,13 @@ from .policy import Actor, Network, FRAME_DIM, CRITIC_DIM, POLICY_FORMAT, critic
 from .replay import Replay
 from .imagine import frozen, rollout, make_imagined_step
 from .recovery import recover_invalid_envs
+from go2w_supermimic.robot.spec import get_robot_spec
 
 
 def constants_from_bridge(bridge):
-  """Fixed gains/limits of this Go2W task; no per-environment gain randomization."""
+  """Fixed gains/limits of this robot/task; no per-environment gain randomization."""
   d, dev = bridge.robot.data, bridge.env.device
+  spec = bridge.spec
   from .terrain_posture import env_posture_cost, LEG_SCALES
   revised = bridge.env.cfg.rewards["leg_posture"].func is env_posture_cost or "wheel_obstacle_clearance" in bridge.env.cfg.rewards
   return {
@@ -31,15 +33,62 @@ def constants_from_bridge(bridge):
     "rolling_rewards": "unnecessary_wheel_lift" in bridge.env.cfg.rewards,
     "obstacle_progress": "obstacle_progress" in bridge.env.cfg.rewards,
     "wheel_action_scale": bridge.env.cfg.actions["wheel_vel"].scale,
-    "leg_action_scale": torch.tensor(LEG_SCALES if isinstance(bridge.env.cfg.actions["joint_pos"].scale, dict) else (.25,) * 12, device=dev),
+    "wheel_action_clip": spec.wheel_action_clip,
+    "wheel_kd": spec.wheel_kd,
+    "wheel_effort": spec.wheel_effort,
+    "leg_action_scale": torch.tensor(LEG_SCALES if isinstance(bridge.env.cfg.actions["joint_pos"].scale, dict) else (spec.leg_action_scale,) * 12, device=dev),
     "terrain_rewards": hasattr(bridge, "field"),
     "upright_std": bridge.env.cfg.rewards["upright"].params["std"],
     "default_q": d.default_joint_pos[0, bridge.legs].detach().clone(),
     "limits": d.soft_joint_pos_limits[0, bridge.legs].detach().clone(),
-    "kp": torch.tensor([20., 20., 40.] * 4, device=dev),
-    "kd": torch.tensor([1., 1., 2.] * 4, device=dev),
-    "effort": torch.tensor([23.5, 23.5, 45.] * 4, device=dev),
+    "kp": torch.tensor(spec.leg_kp, device=dev),
+    "kd": torch.tensor(spec.leg_kd, device=dev),
+    "effort": torch.tensor(spec.leg_effort, device=dev),
   }
+
+
+def _joint_scale(name, scale):
+  """Resolve a per-joint action scale from a float or regex-keyed dict."""
+  if not isinstance(scale, dict):
+    return float(scale)
+  import re
+  for pattern, value in scale.items():
+    if re.fullmatch(pattern, name):
+      return float(value)
+  raise ValueError(f"No action scale matches {name!r} in {scale}")
+
+
+def source_actor_scales(checkpoint):
+  """Leg/wheel action scales the source actor was trained with."""
+  fmt = checkpoint.get("format") or ""
+  cfg = checkpoint.get("config") or {}
+  revision = int(cfg.get("terrain_revision", 1))
+  terrain = fmt.endswith("-terrain-policy-v1")
+  legs = (0.25, 0.6, 0.8) * 4 if (terrain and revision >= 2) else (0.25,) * 12
+  wheel = 35.0 if (terrain and revision >= 3) else get_robot_spec(
+    checkpoint.get("robot", "go2w")).wheel_action_scale
+  return legs, wheel
+
+
+def is_actor_policy(fmt, robot):
+  fmt = fmt or ""
+  return fmt == get_robot_spec(robot).policy_format or fmt.endswith("-terrain-policy-v1")
+
+
+def rescale_actor_output(actor, old_leg, old_wheel, new_leg, new_wheel):
+  """Approximately preserve the initial joint targets across an action-scale change.
+
+  The actor ends in tanh, so scaling the pre-activation rows by old/new is exact
+  only in the small-output limit; it is a warm-start, not an equivalence.
+  """
+  with torch.no_grad():
+    weight, bias = actor.net[-1].weight, actor.net[-1].bias
+    factors = [o / n for o, n in zip(old_leg, new_leg)] + [old_wheel / new_wheel] * 4
+    for i, factor in enumerate(factors):
+      if abs(factor - 1.0) > 1e-9:
+        weight[i].mul_(factor)
+        bias[i].mul_(factor)
+  return factors
 
 
 def actor_learning_rate(args, iteration):
@@ -72,13 +121,16 @@ class Learner:
   """Pure-Torch learner; also usable in small CPU tests without mjlab."""
   def __init__(self, args, field=None):
     self.args, self.field = args, field
-    self.format = POLICY_FORMAT
+    self.robot = getattr(args, "robot", "go2w")
+    self.format = get_robot_spec(self.robot).policy_format
     self.model_class = Go2WWorldModel
     extra = 0
     if field is not None:
-      from .terrain_world_model import TerrainWorldModel, POLICY_FORMAT as TERRAIN_FORMAT
+      from .terrain_world_model import TerrainWorldModel
       from .terrain import SCAN_DIM
-      self.model_class, self.format, extra = TerrainWorldModel, TERRAIN_FORMAT, SCAN_DIM
+      terrain_format = ("go2w-terrain-policy-v1" if self.robot == "go2w"
+                        else f"{self.robot}-terrain-policy-v1")
+      self.model_class, self.format, extra = TerrainWorldModel, terrain_format, SCAN_DIM
     teacher = getattr(args, "teacher_task", None)
     if teacher:
       self.format = "go2w-supermimic-teacher-v1"
@@ -150,6 +202,7 @@ class Learner:
   def save(self, path, step, env_order, dt):
     checkpoint = {
       "training_algorithm": "go2w-full-return-events-v1",
+      "robot": self.robot,
       "format": self.format, "step": step, "history": self.actor.history,
       "actor_wheel_vel": False,
       "actor_hidden": self.actor.hidden, "actor": self.actor.state_dict(),
@@ -170,7 +223,9 @@ class Learner:
   def load(self, path, env_order, dt):
     ckpt = torch.load(path, map_location=self.args.device, weights_only=True)
     if ckpt.get("format") != self.format:
-      raise ValueError("Resume requires a Go2W policy checkpoint")
+      raise ValueError("Resume requires a matching policy checkpoint")
+    if ckpt.get("robot", "go2w") != self.robot:
+      raise ValueError("Resume requires the same robot")
     if ckpt["env_action_order"] != list(env_order) or abs(ckpt["dt"] - dt) > 1e-8:
       raise ValueError("Checkpoint action order/control timestep differs from this environment")
     if ckpt["history"] != self.args.history:
@@ -218,6 +273,11 @@ def parser():
   p.add_argument("--actor-hidden", type=int, nargs="+", default=[256, 128, 64])
   p.add_argument("--critic-hidden", type=int, nargs="+", default=[256, 128, 64])
   p.add_argument("--device", default="cuda:0")
+  p.add_argument("--robot", choices=("go2w", "d1"), default="go2w")
+  p.add_argument("--port-faithful", action="store_true",
+                 help="Keep Go2W v1-v7 recipe values; apply only the robot layer for D1")
+  p.add_argument("--collision-force", type=float, default=None,
+                 help="Override non-wheel collision termination threshold in N")
   p.add_argument("--teacher-task", choices=("platform", "gap"))
   p.add_argument("--level", type=int, choices=range(6), help="Fixed Teacher obstacle level")
   p.add_argument("--terrain", action="store_true", help="Blind static rough-terrain task")
@@ -225,8 +285,23 @@ def parser():
                  help="2: larger leg actions; 3: bidirectional commands; 4: rolling rewards and 30cm stairs; 5: performance-gated stair curriculum; 6: wheel-local clearance; 7: v5 plus non-wheel collision termination; new run required")
   p.add_argument("--command-curriculum", action="store_true", help="Progressively widen velocity ranges")
   p.add_argument("--command-curriculum-start", type=int, default=0, help="Learner iteration where the velocity schedule starts; preserve on resume")
-  p.add_argument("--init-actor", default="", help="Initialize only the actor from a flat policy; dynamics/critic start fresh")
+  p.add_argument("--init-actor", default="", help="Initialize only the actor from a flat or terrain policy of the same robot; dynamics/critic start fresh")
+  p.add_argument("--init-actor-rescale", action="store_true", help="Rescale the warm-start actor's last layer for a changed action scale")
   p.add_argument("--resume", default="")
+  p.add_argument("--rescale-resume-actor", action="store_true",
+                 help="Rescale the resumed actor's output layer for a changed action scale")
+  p.add_argument("--stair-tread", type=float, default=None,
+                 help="Override up/down stair tread in metres (v7 uses 0.30)")
+  p.add_argument("--wheel-action-scale", type=float, default=None,
+                 help="Override wheel velocity action scale in rad/s")
+  p.add_argument("--no-rolling-rewards", action=argparse.BooleanOptionalAction, default=False,
+                 help="Remove the v4 rolling / unnecessary wheel-lift reward terms")
+  p.add_argument("--stair-forward-fraction", type=float, default=None,
+                 help="Fraction of stair commands forced to low-speed pure forward/backward")
+  p.add_argument("--rubble-proportion", type=float, default=None,
+                 help="Override the rubble course proportion and renormalise the terrain mix")
+  p.add_argument("--rubble-forward", action=argparse.BooleanOptionalAction, default=False,
+                 help="Treat rubble as a traversal course (low-speed pure forward/backward commands)")
   p.add_argument("--output", default="")
   return p
 
@@ -275,21 +350,75 @@ def main(argv=None):
   torch.manual_seed(args.seed)
   if args.resume and args.init_actor:
     p.error("Choose resume or init-actor")
-  if args.terrain_revision >= 2 and (not args.terrain or args.init_actor):
-    p.error("terrain-revision >=2 requires --terrain and cannot initialize a flat actor")
+  if args.terrain_revision >= 2 and not args.terrain:
+    p.error("terrain-revision >=2 requires --terrain")
+  if args.terrain_revision >= 2 and args.init_actor and not args.init_actor_rescale:
+    p.error("terrain-revision >=2 actor warm-start requires --init-actor-rescale")
+  if args.init_actor_rescale and not args.init_actor:
+    p.error("--init-actor-rescale requires --init-actor")
+  if args.robot != "go2w" and args.teacher_task:
+    p.error("Teacher integration is currently Go2W-only")
+  # D1 revisions 3-7 are supported through robot-specific overrides in the
+  # terrain config (deployment wheel scale, narrow commands, 40 N collisions).
+  # A faithful port must also use Go2W's 5-stage command curriculum.
+  stage_robot = "go2w" if args.port_faithful else args.robot
   if args.teacher_task:
     from go2w_supermimic.teacher.env import teacher_env_cfg
     cfg = teacher_env_cfg(args.teacher_task, args.num_envs, args.seed, args.level, args.history)
   elif args.terrain:
     from go2w_supermimic.env.terrain import go2w_velocity_terrain_env_cfg
-    cfg = go2w_velocity_terrain_env_cfg(history=args.history, seed=args.seed, revision=args.terrain_revision)
+    cfg = go2w_velocity_terrain_env_cfg(history=args.history, seed=args.seed,
+                                        revision=args.terrain_revision, robot=args.robot,
+                                        port_faithful=args.port_faithful,
+                                        collision_force=args.collision_force)
   else:
-    cfg = go2w_velocity_flat_env_cfg(history=args.history)
+    cfg = go2w_velocity_flat_env_cfg(history=args.history, robot=args.robot)
   if args.command_curriculum:
     if not args.terrain or args.terrain_revision < 4:
       p.error("command-curriculum requires terrain revision >=4")
     from .command_curriculum import set_command_stage
-    set_command_stage(cfg.commands["twist"], 0)
+    set_command_stage(cfg.commands["twist"], 0, robot=stage_robot)
+  # Fine-tuning knobs: environment changes without switching the revision.
+  # They are recorded in the checkpoint config so evaluation rebuilds the
+  # same task.
+  if args.wheel_action_scale is not None:
+    if args.wheel_action_scale <= 0:
+      p.error("--wheel-action-scale must be positive")
+    cfg.actions["wheel_vel"].scale = float(args.wheel_action_scale)
+  if args.terrain and args.stair_tread is not None:
+    if args.stair_tread <= 0:
+      p.error("--stair-tread must be positive")
+    for kind, course in cfg.scene.terrain.terrain_generator.sub_terrains.items():
+      if kind in ("up", "down"):
+        course.stair_tread = float(args.stair_tread)
+  if args.terrain and args.no_rolling_rewards:
+    for name in ("unnecessary_wheel_lift", "rolling_leg_motion"):
+      cfg.rewards.pop(name, None)
+  if args.terrain and args.stair_forward_fraction is not None:
+    if not 0. <= args.stair_forward_fraction <= 1.:
+      p.error("--stair-forward-fraction must be in [0, 1]")
+    from .mixed_commands import MixedVelocityCommandCfg
+    twist = cfg.commands["twist"]
+    if not isinstance(twist, MixedVelocityCommandCfg):
+      p.error("--stair-forward-fraction requires terrain revision >=4")
+    twist.traverse_fraction = float(args.stair_forward_fraction)
+  if args.terrain and args.rubble_proportion is not None:
+    if not 0. < args.rubble_proportion <= 1.:
+      p.error("--rubble-proportion must be in (0, 1]")
+    courses = cfg.scene.terrain.terrain_generator.sub_terrains
+    if "rubble" not in courses:
+      p.error("--rubble-proportion requires a rubble sub-terrain")
+    courses["rubble"].proportion = float(args.rubble_proportion)
+    total = sum(course.proportion for course in courses.values())
+    for course in courses.values():
+      course.proportion = course.proportion / total
+  if args.terrain and args.rubble_forward:
+    from .mixed_commands import MixedVelocityCommandCfg
+    twist = cfg.commands["twist"]
+    if not isinstance(twist, MixedVelocityCommandCfg):
+      p.error("--rubble-forward requires terrain revision >=4")
+    if "rubble" not in twist.traversal_kinds:
+      twist.traversal_kinds = tuple(twist.traversal_kinds) + ("rubble",)
   cfg.seed = args.seed
   cfg.scene.num_envs = args.num_envs
   env = ManagerBasedRlEnv(cfg=cfg, device=args.device)
@@ -303,32 +432,58 @@ def main(argv=None):
         field = TeacherTerrainField.for_task(env, args.teacher_task, args.level)
       else:
         field = TerrainField.from_env(env)
-      bridge = TerrainBridge(env, field)
+      bridge = TerrainBridge(env, field, get_robot_spec(args.robot))
       env._go2w_posture_bridge = bridge
       print(f"Shared terrain atlas: {field.h.numel()*4/2**20:.1f} MiB", flush=True)
     else:
-      bridge = Go2WBridge(env)
+      bridge = Go2WBridge(env, get_robot_spec(args.robot))
     learner = Learner(args, field)
     if args.init_actor:
       ckpt = torch.load(args.init_actor, map_location=args.device, weights_only=True)
-      if ckpt.get("format") != POLICY_FORMAT or ckpt["history"] != args.history:
-        raise ValueError("init-actor requires a matching flat Go2W actor")
+      if (ckpt.get("robot", "go2w") != args.robot
+          or not is_actor_policy(ckpt.get("format"), args.robot)
+          or ckpt["history"] != args.history):
+        raise ValueError("init-actor requires a matching flat/terrain actor for the same robot")
       if ckpt["env_action_order"] != list(bridge.to_env) or abs(ckpt["dt"]-env.step_dt)>1e-8:
         raise ValueError("Warm-start action contract differs")
       if checkpoint_wheel_vel(ckpt):
         raise ValueError("Cannot initialize a 245D actor from a legacy wheel-speed actor")
       learner.actor.load_state_dict(ckpt["actor"])
+      if args.init_actor_rescale:
+        spec = get_robot_spec(args.robot)
+        old_leg, old_wheel = source_actor_scales(ckpt)
+        new_leg = tuple(_joint_scale(n, cfg.actions["joint_pos"].scale)
+                        for n in spec.leg_joint_names)
+        new_wheel = float(cfg.actions["wheel_vel"].scale)
+        factors = rescale_actor_output(learner.actor, old_leg, old_wheel,
+                                       new_leg, new_wheel)
+        print("Actor warm-start rescaled; leg factors "
+              + ", ".join(f"{f:.3f}" for f in factors[:12])
+              + f"; wheel factor {factors[12]:.3f}", flush=True)
     constants = constants_from_bridge(bridge)
     weights = {name: term.weight for name, term in cfg.rewards.items()}
     contact_targets = args.terrain and args.terrain_revision >= 4
     replay = Replay(args.buffer_len, args.num_envs, args.device, FRAME_DIM * args.history,
                     terrain=args.terrain, contacts=contact_targets, courses=stair_training, collisions=collision_targets)
     start = learner.load(args.resume, bridge.to_env, env.step_dt) if args.resume else 0
+    if args.resume and args.rescale_resume_actor:
+      ckpt = torch.load(args.resume, map_location=args.device, weights_only=True)
+      spec = get_robot_spec(args.robot)
+      old_leg, old_wheel = source_actor_scales(ckpt)
+      new_leg = tuple(_joint_scale(n, cfg.actions["joint_pos"].scale)
+                      for n in spec.leg_joint_names)
+      new_wheel = float(cfg.actions["wheel_vel"].scale)
+      factors = rescale_actor_output(learner.actor, old_leg, old_wheel,
+                                     new_leg, new_wheel)
+      print("Resumed actor rescaled; leg factors "
+            + ", ".join(f"{f:.3f}" for f in factors[:12])
+            + f"; wheel factor {factors[12]:.3f}", flush=True)
     if args.command_curriculum:
       set_command_stage(env.command_manager.get_term("twist").cfg,
                         start - args.command_curriculum_start,
                         stage=(int(learner.curriculum_state['stage']) if learner.curriculum_state else 0)
-                        if stair_training else None)
+                        if stair_training else None,
+                        robot=stage_robot)
     if args.terrain and learner.terrain_state is not None:
       terrain = env.scene.terrain
       levels = learner.terrain_state["levels"].to(args.device)
@@ -349,7 +504,14 @@ def main(argv=None):
       velocity_ema = saved['velocity_ema'] if saved else [1., 1., 1.]
       if saved:
         stats.copy_(saved['stats'].to(env.device))
-      set_command_stage(env.command_manager.get_term('twist').cfg, 0, stage=command_stage)
+      set_command_stage(env.command_manager.get_term('twist').cfg, 0, stage=command_stage, robot=stage_robot)
+      if args.robot == "d1" and not args.port_faithful:
+        time_stage = set_command_stage(env.command_manager.get_term("twist").cfg,
+                                       start - args.command_curriculum_start,
+                                       robot=stage_robot)
+        command_stage = max(command_stage, time_stage)
+        set_command_stage(env.command_manager.get_term('twist').cfg, 0,
+                          stage=command_stage, robot=stage_robot)
     if start >= args.iterations:
       raise ValueError("iterations must exceed the resumed checkpoint step")
     if obs["actor"].shape[-1] != FRAME_DIM * args.history:
@@ -367,13 +529,47 @@ def main(argv=None):
     invalid_env_resets = 0
     began = time.monotonic()
     print(f"Go2W replay storage: {sum(t.numel() * t.element_size() for t in replay.data.values()) / 2**20:.1f} MiB", flush=True)
+
+    # D1 v7: a from-scratch policy contacts non-wheel bodies constantly, so the
+    # collision termination starts effectively off and tightens with training.
+    explicit_collision = (args.collision_force is not None and args.terrain
+                          and args.terrain_revision >= 7)
+    v7_collision = (args.robot == "d1" and args.terrain
+                    and args.terrain_revision >= 7 and not args.teacher_task
+                    and not args.port_faithful and not explicit_collision)
+    if explicit_collision:
+      env._nonwheel_force_threshold = float(args.collision_force)
+    def d1_collision_limit(step):
+      # 300 N early, 100 N mid-run, then the deployment-grade 40 N.
+      if step < int(0.10 * args.iterations):
+        return 300.
+      if step < int(0.25 * args.iterations):
+        return 100.
+      return 40.
+    collision_limit = None
+    if v7_collision:
+      collision_limit = d1_collision_limit(start)
+      env._nonwheel_force_threshold = collision_limit
     with (output / "metrics.jsonl").open("a") as log:
       for step in range(start, args.iterations):
+        if v7_collision:
+          collision_limit = d1_collision_limit(step)
+          env._nonwheel_force_threshold = collision_limit
         for group in learner.optimizers[1].param_groups:
           group["lr"] = actor_learning_rate(args, step)
-        if args.command_curriculum and args.terrain_revision < 5:
-          command_stage = set_command_stage(env.command_manager.get_term("twist").cfg,
-                                             step - args.command_curriculum_start)
+        if args.command_curriculum and (args.terrain_revision < 5 or
+                                        (args.robot == "d1" and not args.port_faithful)):
+          time_stage = set_command_stage(env.command_manager.get_term("twist").cfg,
+                                          step - args.command_curriculum_start,
+                                          robot=stage_robot)
+          if args.robot == "d1" and not args.port_faithful:
+            # D1 decouples the command schedule from the performance-gated
+            # stair curriculum; a stair promotion may still push it ahead.
+            command_stage = max(command_stage, time_stage)
+            set_command_stage(env.command_manager.get_term("twist").cfg, 0,
+                              stage=command_stage, robot=stage_robot)
+          else:
+            command_stage = time_stage
         for _ in range(args.num_steps_per_env):
           with torch.no_grad():
             history = obs["actor"].clone()
@@ -456,6 +652,10 @@ def main(argv=None):
                      elapsed_s=time.monotonic() - began)
           if collision_targets:
             row['nonwheel_terminations'] = nonwheel_terminations
+            if v7_collision:
+              row['nonwheel_force_threshold'] = collision_limit
+            elif explicit_collision:
+              row['nonwheel_force_threshold'] = float(args.collision_force)
           if args.terrain:
             row.update({k:v.item() for k,v in learner.model.last_contact_metrics.items()})
             levels = env.scene.terrain.terrain_levels
@@ -488,10 +688,14 @@ def main(argv=None):
           log.write(json.dumps(row) + "\n")
           log.flush()
           print(json.dumps(row), flush=True)
-          if stair_training and promoted != command_stage:
-            command_stage = promoted
-            env._stair_stats.zero_()  # Fresh performance window for the next stage.
-            set_command_stage(env.command_manager.get_term('twist').cfg, 0, stage=command_stage)
+          if stair_training:
+            if args.robot == "d1" and not args.port_faithful:
+              promoted = max(promoted, command_stage)
+            if promoted != command_stage:
+              command_stage = promoted
+              env._stair_stats.zero_()  # Fresh performance window for the next stage.
+              set_command_stage(env.command_manager.get_term('twist').cfg, 0,
+                                stage=command_stage, robot=stage_robot)
           reward_totals.zero_()
           totals.zero_()
           interval_steps = 0

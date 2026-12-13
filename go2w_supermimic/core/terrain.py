@@ -92,8 +92,8 @@ def advance_pose(pose, delta):
   return pose+torch.stack((c*delta[:,0]-s*delta[:,1],s*delta[:,0]+c*delta[:,1],delta[:,2]),-1)
 
 class TerrainBridge(Go2WBridge):
-  def __init__(self, env, field):
-    super().__init__(env)
+  def __init__(self, env, field, spec=None):
+    super().__init__(env, spec)
     self.field=field
 
   def state(self):

@@ -1,36 +1,46 @@
-"""Explicit name-based mapping between mjlab and canonical Go2W model tensors."""
+"""Explicit name-based mapping between mjlab and canonical wheel-legged tensors.
 
+Canonical order is [twelve leg joints][four wheels], FL/FR/RL/RR. The spec is
+selected by name so the same bridge serves Go2W and D1.
+"""
+
+import mujoco
 import torch
 
-from go2w_supermimic.robot.config import LEG_JOINT_NAMES, WHEEL_JOINT_NAMES, WHEEL_GEOM_NAMES
+from go2w_supermimic.robot.spec import RobotSpec, get_robot_spec
 from .world_model import STATE_DIM, ACTION_DIM
 
 
 class Go2WBridge:
-  def __init__(self, env):
+  def __init__(self, env, spec: RobotSpec | None = None):
     self.env = env
+    self.spec = spec or get_robot_spec("go2w")
     self.robot = env.scene["robot"]
-    self.legs, _ = self.robot.find_joints(LEG_JOINT_NAMES, preserve_order=True)
-    self.wheels, _ = self.robot.find_joints(WHEEL_JOINT_NAMES, preserve_order=True)
+    self.legs, _ = self.robot.find_joints(self.spec.leg_joint_names, preserve_order=True)
+    self.wheels, _ = self.robot.find_joints(self.spec.wheel_joint_names, preserve_order=True)
     if len(self.legs) != 12 or len(self.wheels) != 4:
-      raise ValueError("Go2W requires 12 leg joints and 4 wheel joints")
+      raise ValueError(f"{self.spec.name} requires 12 leg joints and 4 wheel joints")
     pos = env.action_manager.get_term("joint_pos")
     vel = env.action_manager.get_term("wheel_vel")
     if list(env.cfg.actions) != ["joint_pos", "wheel_vel"]:
       raise ValueError("Expected joint_pos then wheel_vel action terms")
     names = list(pos.target_names) + list(vel.target_names)
-    canonical = LEG_JOINT_NAMES + WHEEL_JOINT_NAMES
+    canonical = self.spec.leg_joint_names + self.spec.wheel_joint_names
     if len(names) != ACTION_DIM or set(names) != set(canonical):
-      raise ValueError("Unexpected Go2W action targets")
+      raise ValueError(f"Unexpected {self.spec.name} action targets")
     self.to_canonical = [names.index(n) for n in canonical]
     self.to_env = [canonical.index(n) for n in names]
-    geoms, _ = self.robot.find_geoms(WHEEL_GEOM_NAMES, preserve_order=True)
+    geoms, _ = self.robot.find_geoms(self.spec.wheel_geom_names, preserve_order=True)
     self.geoms = self.robot.indexing.geom_ids[geoms]
-    body, _ = self.robot.find_bodies("base_link")
+    body, _ = self.robot.find_bodies(self.spec.com_body)
     self.base = self.robot.indexing.body_ids[body[0]]
-    # XML reference, not an already-randomized simulator value after reset.
-    from go2w_supermimic.robot.config import get_spec
-    self.nominal_com = torch.as_tensor(get_spec().body("base_link").ipos.copy(),
+    # Compiled XML reference, not an already-randomized simulator value after
+    # reset. Compiling is required because massless dummy bodies such as D1's
+    # base_link leave the uncompiled spec's ipos uninitialised.
+    nominal = self.spec.robot_cfg_fn().spec_fn().compile()
+    nominal_body = mujoco.mj_name2id(nominal, mujoco.mjtObj.mjOBJ_BODY,
+                                     self.spec.com_body)
+    self.nominal_com = torch.as_tensor(nominal.body_ipos[nominal_body].copy(),
                                        device=env.device, dtype=torch.float32)
 
   def canonical_action(self, action):
@@ -69,7 +79,7 @@ class Go2WBridge:
     from mjlab.utils.lab_api.math import quat_apply_inverse
     sensor = self.env.scene["wheel_ground_contact"]
     names = [name.split('/')[-1] for name in sensor.primary_names]
-    order = [names.index(f"{leg}_wheel_link") for leg in ("FL","FR","RL","RR")]
+    order = [names.index(name) for name in self.spec.wheel_link_names]
     found = (sensor.data.found[:,order] > 0).float().reshape(-1,4)
     force = sensor.data.force[:,order].reshape(-1,4,3)
     quat = self.robot.data.root_link_quat_w[:,None,:].expand(-1,4,-1)

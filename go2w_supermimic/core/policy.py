@@ -82,8 +82,11 @@ def checkpoint_wheel_vel(checkpoint):
 
 
 def load_actor(checkpoint, device="cpu"):
-  if checkpoint.get("format") not in (POLICY_FORMAT, "go2w-terrain-policy-v1"):
-    raise ValueError("Expected a Go2W policy checkpoint, not Go2 or dynamics-only weights")
+  from go2w_supermimic.robot.spec import get_robot_spec
+  fmt = checkpoint.get("format") or ""
+  flat_formats = (POLICY_FORMAT, get_robot_spec("d1").policy_format)
+  if fmt not in flat_formats and not fmt.endswith("-terrain-policy-v1"):
+    raise ValueError("Expected a flat/terrain policy checkpoint, not dynamics-only weights")
   actor = Actor(checkpoint["history"], checkpoint["actor_hidden"], checkpoint_wheel_vel(checkpoint)).to(device)
   actor.load_state_dict(checkpoint["actor"])
   return actor.eval()
@@ -91,12 +94,34 @@ def load_actor(checkpoint, device="cpu"):
 
 def evaluation_env_cfg(checkpoint, level=0, kind=None):
   """Select the matching task; terrain remains privileged at deployment."""
-  if checkpoint.get("format") == "go2w-terrain-policy-v1":
+  if (checkpoint.get("format") or "").endswith("-terrain-policy-v1"):
     from go2w_supermimic.env.terrain import go2w_velocity_terrain_env_cfg
+    config = checkpoint.get("config") or {}
     cfg = go2w_velocity_terrain_env_cfg(play=True, history=checkpoint["history"],
-                                       seed=checkpoint["config"]["seed"],
-                                       revision=checkpoint["config"].get("terrain_revision", 1),
-                                       actor_wheel_vel=checkpoint_wheel_vel(checkpoint))
+                                       seed=config["seed"],
+                                       revision=config.get("terrain_revision", 1),
+                                       actor_wheel_vel=checkpoint_wheel_vel(checkpoint),
+                                       robot=checkpoint.get("robot", "go2w"),
+                                       port_faithful=bool(config.get("port_faithful", False)),
+                                       collision_force=config.get("collision_force"))
+    # Fine-tuning overrides recorded in the checkpoint config.
+    if config.get("wheel_action_scale") is not None:
+      cfg.actions["wheel_vel"].scale = float(config["wheel_action_scale"])
+    if config.get("stair_tread") is not None:
+      tread = float(config["stair_tread"])
+      for course_kind, course in cfg.scene.terrain.terrain_generator.sub_terrains.items():
+        if course_kind in ("up", "down"):
+          course.stair_tread = tread
+    if config.get("rubble_proportion") is not None:
+      courses = cfg.scene.terrain.terrain_generator.sub_terrains
+      if "rubble" in courses:
+        courses["rubble"].proportion = float(config["rubble_proportion"])
+        total = sum(course.proportion for course in courses.values())
+        for course in courses.values():
+          course.proportion = course.proportion / total
+    if config.get("no_rolling_rewards"):
+      for name in ("unnecessary_wheel_lift", "rolling_leg_motion"):
+        cfg.rewards.pop(name, None)
     # A single staircase can overlap the robot's pre-reset origin at compile
     # time. Reserve contacts for that transient pose as well as normal rolling.
     cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 512)
@@ -112,4 +137,5 @@ def evaluation_env_cfg(checkpoint, level=0, kind=None):
     return cfg
   from go2w_supermimic.env.flat import go2w_velocity_flat_env_cfg
   return go2w_velocity_flat_env_cfg(play=True, history=checkpoint["history"],
-                                     actor_wheel_vel=checkpoint_wheel_vel(checkpoint))
+                                    actor_wheel_vel=checkpoint_wheel_vel(checkpoint),
+                                    robot=checkpoint.get("robot", "go2w"))

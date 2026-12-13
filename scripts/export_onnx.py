@@ -53,7 +53,7 @@ def export(path, output=None):
   session = ort.InferenceSession(str(output), providers=["CPUExecutionProvider"])
   actual = session.run(None, {n: x.numpy() for n, x in zip(names, inputs)})[0]
   np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
-  metadata = {k: checkpoint[k] for k in ("format", "history", "dt", "step", "env_action_order", "camera", "config") if k in checkpoint}
+  metadata = {k: checkpoint[k] for k in ("format", "robot", "history", "dt", "step", "env_action_order", "camera", "config") if k in checkpoint}
   metadata.update(inputs={n: list(x.shape[1:]) for n, x in zip(names, inputs)}, output_action_dim=16,
                   actor_wheel_vel=actor.actor_wheel_vel)
   output.with_suffix('.json').write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + '\n')

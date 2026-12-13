@@ -82,7 +82,7 @@ def main(argv=None):
         actor = load_actor(checkpoint, args.device)
     actor_wheel_vel = checkpoint.get("actor_wheel_vel", False) if args.onnx else actor.actor_wheel_vel
     # Retain only metadata required to rebuild a scene, not training tensors.
-    checkpoint = {k: checkpoint[k] for k in ("format", "history", "config", "env_action_order", "dt", "step")}
+    checkpoint = {k: checkpoint[k] for k in ("format", "robot", "history", "config", "env_action_order", "dt", "step") if k in checkpoint}
     checkpoint["actor_wheel_vel"] = actor_wheel_vel
     def build_scene(kind, level):
       if teacher:
@@ -112,8 +112,10 @@ def main(argv=None):
       cfg.viewer.enable_reflections = args.shadows
       cfg.viewer.distance, cfg.viewer.elevation, cfg.viewer.azimuth = 2.5, -20., 140.
       new_env = ManagerBasedRlEnv(cfg=cfg, device=args.device, render_mode="rgb_array")
-      bridge = (TerrainBridge(new_env, TeacherTerrainField.from_env(new_env, preserve_negative=True))
-                if teacher else Go2WBridge(new_env))
+      from go2w_supermimic.robot.spec import get_robot_spec
+      spec = get_robot_spec(checkpoint.get("robot", "go2w"))
+      bridge = (TerrainBridge(new_env, TeacherTerrainField.from_env(new_env, preserve_negative=True), spec)
+                if teacher else Go2WBridge(new_env, spec))
       if checkpoint["env_action_order"] != bridge.to_env or abs(checkpoint["dt"] - new_env.step_dt) > 1e-8:
         new_env.close()
         raise ValueError("Checkpoint action order/control timestep mismatch")
@@ -129,7 +131,7 @@ def main(argv=None):
     kind, level = args.terrain_kind, args.terrain_level
     env, bridge, obs = build_scene(kind, level)
     metadata = dict(checkpoint=args.checkpoint.name, iteration=checkpoint["step"],
-                    terrain=teacher or checkpoint["format"] == "go2w-terrain-policy-v1",
+                    terrain=teacher or (checkpoint.get("format") or "").endswith("-terrain-policy-v1"),
                     teacher=teacher, device=args.device,
                     render_width=args.width, render_height=args.height,
                     teacher_reward_revision=checkpoint["config"].get("platform_reward_revision", 1),

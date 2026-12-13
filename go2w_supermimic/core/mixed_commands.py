@@ -4,7 +4,7 @@ import torch
 from mjlab.tasks.velocity.mdp.velocity_command import UniformVelocityCommand, UniformVelocityCommandCfg
 
 
-def mix_commands(values, stairs):
+def mix_commands(values, stairs, traverse_fraction=.8):
   result = values.clone()
   mode = torch.rand(len(values),device=values.device)
   # General terrain: 40% pure vx, 20% pure vy, 20% pure yaw, 20% combined.
@@ -12,9 +12,9 @@ def mix_commands(values, stairs):
   result[(mode>=.4)&(mode<.6),0] = 0.
   result[(mode>=.4)&(mode<.6),2] = 0.
   result[(mode>=.6)&(mode<.8),:2] = 0.
-  # Stairs: 80% low-speed pure forward/backward, 20% full-range commands.
+  # Stairs: low-speed pure forward/backward (80% in v7), rest full-range.
   result[stairs] = values[stairs]
-  traverse = stairs & (mode<.8)
+  traverse = stairs & (mode<traverse_fraction)
   magnitude = .2 + .4*torch.rand(len(values),device=values.device)
   result[traverse,0] = torch.where(values[traverse,0]<0,-magnitude[traverse],magnitude[traverse])
   result[traverse,1:] = 0.
@@ -27,7 +27,7 @@ class MixedVelocityCommand(UniformVelocityCommand):
     gen = self._env.cfg.scene.terrain.terrain_generator
     stair_columns = torch.tensor([c.kind in self.cfg.traversal_kinds for c in gen.sub_terrains.values()],device=self.device)
     stairs = stair_columns[self._env.scene.terrain.terrain_types[env_ids]]
-    mixed = mix_commands(self.vel_command_b[env_ids],stairs)
+    mixed = mix_commands(self.vel_command_b[env_ids],stairs,self.cfg.traverse_fraction)
     # Stair magnitudes must obey the current curriculum bounds, including reverse.
     for i, bounds in enumerate((self.cfg.ranges.lin_vel_x, self.cfg.ranges.lin_vel_y, self.cfg.ranges.ang_vel_z)):
       mixed[:,i].clamp_(*bounds)
@@ -51,5 +51,6 @@ class MixedVelocityCommandCfg(UniformVelocityCommandCfg):
   forward_course_kind: str | None = None
   forward_course_speed: tuple[float, float] = (.50, 1.00)
   traversal_kinds: tuple[str, ...] = ("up", "down")
+  traverse_fraction: float = .8
   def build(self, env):
     return MixedVelocityCommand(self,env)

@@ -3,6 +3,10 @@ import torch
 
 
 def illegal_nonwheel_contact(env, force_threshold=10.):
+  # Training can schedule the threshold through an env attribute; the term
+  # config is copied when the manager is built, so mutating cfg.params later
+  # has no effect.
+  force_threshold = getattr(env, '_nonwheel_force_threshold', force_threshold)
   data = env.scene['nonwheel_ground_contact'].data
   force = data.force_history if data.force_history is not None else data.force
   finite = torch.isfinite(force).flatten(1).all(-1)

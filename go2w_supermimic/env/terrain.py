@@ -148,10 +148,15 @@ def bidirectional_curriculum(env, env_ids):
   return terrain.terrain_levels.float().mean()
 
 
-def go2w_velocity_terrain_env_cfg(play=False, history=5, seed=0, revision=1, actor_wheel_vel=False):
+def go2w_velocity_terrain_env_cfg(play=False, history=5, seed=0, revision=1,
+                                  actor_wheel_vel=False, robot="go2w",
+                                  port_faithful=False, collision_force=None):
   if revision not in (1, 2, 3, 4, 5, 6, 7):
     raise ValueError("Terrain revision must be 1, 2, 3, 4, 5, 6 or 7")
-  cfg = go2w_velocity_flat_env_cfg(play=play, history=history, actor_wheel_vel=actor_wheel_vel)
+  from go2w_supermimic.robot.spec import get_robot_spec
+  spec = get_robot_spec(robot)
+  cfg = go2w_velocity_flat_env_cfg(play=play, history=history,
+                                   actor_wheel_vel=actor_wheel_vel, robot=robot)
   cfg.sim.nconmax = 128
   cfg.sim.njmax = 512
   cfg.scene.terrain.terrain_type = "generator"
@@ -197,7 +202,7 @@ def go2w_velocity_terrain_env_cfg(play=False, history=5, seed=0, revision=1, act
     from mjlab.sensor import ContactMatch, ContactSensorCfg
     cfg.scene.sensors = tuple(cfg.scene.sensors or ()) + (ContactSensorCfg(
       name="wheel_ground_contact", primary=ContactMatch(mode="body",
-        pattern=tuple(f"{leg}_wheel_link" for leg in ("FL","FR","RL","RR")), entity="robot"),
+        pattern=spec.wheel_link_names, entity="robot"),
       secondary=ContactMatch(mode="body", pattern="terrain"),
       fields=("found","force"), reduce="netforce", num_slots=1),)
     from go2w_supermimic.core.rolling_rewards import env_rolling_cost
@@ -230,10 +235,24 @@ def go2w_velocity_terrain_env_cfg(play=False, history=5, seed=0, revision=1, act
     cfg.scene.sensors += (ContactSensorCfg(
       name='nonwheel_ground_contact',
       primary=ContactMatch(mode='body', pattern='.*', entity='robot',
-                           exclude=tuple(f'{leg}_wheel_link' for leg in ('FL','FR','RL','RR'))),
+                           exclude=spec.wheel_link_names),
       secondary=ContactMatch(mode='body', pattern='terrain'),
       fields=('found','force'), reduce='netforce', num_slots=1,
       history_length=cfg.decimation),)
+    threshold = 10. if (port_faithful or robot != 'd1') else 40.
+    if collision_force is not None:
+      threshold = float(collision_force)
     cfg.terminations['illegal_nonwheel_contact'] = TerminationTermCfg(
-      func=illegal_nonwheel_contact, params={'force_threshold':10.})
+      func=illegal_nonwheel_contact,
+      params={'force_threshold': threshold})
+  if robot == 'd1' and revision >= 3 and not port_faithful:
+    # D1 v7-like overrides: keep the deployment wheel-velocity contract (5 rad/s)
+    # and narrow the command space to what the 12 N·m wheels can reach.
+    cfg.actions['wheel_vel'].scale = spec.wheel_action_scale
+    command = cfg.commands['twist']
+    command.ranges.lin_vel_x = (0.15, 0.45)
+    command.ranges.lin_vel_y = (-0.15, 0.15)
+    command.ranges.ang_vel_z = (-0.35, 0.35)
+    command.rel_standing_envs = 0.1
+    cfg.episode_length_s = 45.0
   return cfg

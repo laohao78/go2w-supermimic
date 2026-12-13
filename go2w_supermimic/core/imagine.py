@@ -34,7 +34,10 @@ def reward_terms(state, action, previous, command, constants, survival_prob, sca
   # integration over substeps. The low-weight effort term is approximate.
   leg_torque = (constants["kp"] * (constants.get("leg_action_scale", 0.25) * action[:, :12] - q)
                 - constants["kd"] * qd).clamp(-constants["effort"], constants["effort"])
-  wheel_torque = (2. * ((constants.get("wheel_action_scale", 15.) * action[:, 12:]).clamp(-35., 35.) - wd)).clamp(-45., 45.)
+  wheel_target = (constants.get("wheel_action_scale", 15.) * action[:, 12:]).clamp(
+    -constants.get("wheel_action_clip", 35.), constants.get("wheel_action_clip", 35.))
+  wheel_torque = (constants.get("wheel_kd", 2.) * (wheel_target - wd)).clamp(
+    -constants.get("wheel_effort", 45.), constants.get("wheel_effort", 45.))
   absolute_q = q + constants["default_q"]
   limits = ((constants["limits"][..., 0] - absolute_q).clamp_min(0)
             + (absolute_q - constants["limits"][..., 1]).clamp_min(0)).sum(-1)

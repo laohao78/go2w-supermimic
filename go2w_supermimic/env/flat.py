@@ -1,4 +1,4 @@
-"""Small flat-ground velocity task for the Go2W mixed leg/wheel controller.
+"""Small flat-ground velocity task for a wheel-legged controller.
 
 This environment is independent of the chase-specific SuperMimic learner.
 """
@@ -16,9 +16,7 @@ from mjlab.tasks.velocity import mdp as velocity_mdp
 from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
 from mjlab.utils.noise import UniformNoiseCfg
 
-from go2w_supermimic.robot.config import (
-  LEG_JOINT_NAMES, WHEEL_JOINT_NAMES, WHEEL_GEOM_NAMES, get_go2w_robot_cfg,
-)
+from go2w_supermimic.robot.spec import get_robot_spec
 
 ACTOR_HISTORY = 5
 
@@ -43,11 +41,13 @@ def standstill_cost(env, wheel_cfg: SceneEntityCfg) -> torch.Tensor:
   return standing * cost
 
 
-def go2w_velocity_flat_env_cfg(play: bool = False, history: int = ACTOR_HISTORY, actor_wheel_vel: bool = False):
+def go2w_velocity_flat_env_cfg(play: bool = False, history: int = ACTOR_HISTORY,
+                               actor_wheel_vel: bool = False, robot: str = "go2w"):
   if history < 1:
     raise ValueError("history must be at least 1")
+  spec = get_robot_spec(robot)
   cfg = make_velocity_env_cfg()
-  cfg.scene.entities = {"robot": get_go2w_robot_cfg()}
+  cfg.scene.entities = {"robot": spec.robot_cfg_fn()}
   cfg.scene.terrain.terrain_type = "plane"
   cfg.scene.terrain.terrain_generator = None
   cfg.scene.sensors = ()
@@ -55,19 +55,20 @@ def go2w_velocity_flat_env_cfg(play: bool = False, history: int = ACTOR_HISTORY,
   cfg.sim.mujoco.cone = "elliptic"
   cfg.sim.mujoco.impratio = 10
   cfg.sim.mujoco.ccd_iterations = 50
-  cfg.viewer.body_name = "base_link"
+  cfg.viewer.body_name = spec.base_body
   cfg.viewer.distance = 2.0
 
-  legs = SceneEntityCfg("robot", joint_names=LEG_JOINT_NAMES, preserve_order=True)
-  wheels = SceneEntityCfg("robot", joint_names=WHEEL_JOINT_NAMES, preserve_order=True)
+  legs = SceneEntityCfg("robot", joint_names=spec.leg_joint_names, preserve_order=True)
+  wheels = SceneEntityCfg("robot", joint_names=spec.wheel_joint_names, preserve_order=True)
   cfg.actions = {
     "joint_pos": JointPositionActionCfg(
-      entity_name="robot", actuator_names=LEG_JOINT_NAMES,
-      scale=0.25, use_default_offset=True,
+      entity_name="robot", actuator_names=spec.leg_joint_names,
+      scale=spec.leg_action_scale, use_default_offset=True,
     ),
     "wheel_vel": JointVelocityActionCfg(
-      entity_name="robot", actuator_names=WHEEL_JOINT_NAMES,
-      scale=15.0, use_default_offset=False, clip={".*": (-35.0, 35.0)},
+      entity_name="robot", actuator_names=spec.wheel_joint_names,
+      scale=spec.wheel_action_scale, use_default_offset=False,
+      clip={".*": (-spec.wheel_action_clip, spec.wheel_action_clip)},
     ),
   }
   # 49 values/frame, 245 with five frames. No measured wheel speed or oracle
@@ -111,8 +112,8 @@ def go2w_velocity_flat_env_cfg(play: bool = False, history: int = ACTOR_HISTORY,
   command.ranges.ang_vel_z = (-0.5, 0.5)
   cfg.curriculum = {}
   cfg.events.pop("push_robot", None)
-  cfg.events["base_com"].params["asset_cfg"].body_names = ("base_link",)
-  cfg.events["foot_friction"].params["asset_cfg"].geom_names = WHEEL_GEOM_NAMES
+  cfg.events["base_com"].params["asset_cfg"].body_names = (spec.com_body,)
+  cfg.events["foot_friction"].params["asset_cfg"].geom_names = spec.wheel_geom_names
   cfg.events["encoder_bias"].params["asset_cfg"] = legs
   # Wheel rolling must not incur quadruped foot slip / swing height costs.
   cfg.rewards = {
@@ -120,7 +121,7 @@ def go2w_velocity_flat_env_cfg(play: bool = False, history: int = ACTOR_HISTORY,
     "track_angular_velocity": cfg.rewards["track_angular_velocity"],
     "upright": RewardTermCfg(func=velocity_mdp.upright, weight=1.0,
                              params={"std": 0.45, "asset_cfg": SceneEntityCfg(
-                               "robot", body_names=("base_link",))}),
+                               "robot", body_names=(spec.base_body,))}),
     "leg_posture": RewardTermCfg(func=leg_posture_cost, weight=-0.2,
                                  params={"asset_cfg": legs}),
     "standstill": RewardTermCfg(func=standstill_cost, weight=-2.0,

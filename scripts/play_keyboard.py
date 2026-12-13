@@ -119,36 +119,79 @@ def main():
   checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=True)
   actor = load_actor(checkpoint, args.device)
   controls = KeyboardInput(args.speed, args.lateral_speed, args.turn_speed)
+  camera = {"azimuth": 140., "elevation": -20., "distance": 2.5}
   from go2w_supermimic.core.policy import evaluation_env_cfg
-  cfg = evaluation_env_cfg(checkpoint, args.terrain_level, args.terrain_kind)
-  cfg.scene.num_envs = 1
-  # Interactive playback continues through falls, contacts and course exits.
-  # mjlab disallows further steps after a termination with auto_reset=False.
-  cfg.auto_reset = False
-  cfg.terminations = {}
-  cfg.seed = 0
-  cfg.episode_length_s = 1e9  # No automatic timed teleport during keyboard play.
-  cfg.commands["twist"] = keyboard_command_cfg(controls)
-  cfg.viewer.width, cfg.viewer.height = args.width, args.height
-  cfg.viewer.distance, cfg.viewer.elevation, cfg.viewer.azimuth = 2.5, -20., 140.
+  from go2w_supermimic.robot.spec import get_robot_spec
+  # Only metadata is needed to rebuild scenes; training tensors stay out.
+  meta = {k: checkpoint[k] for k in ("format", "robot", "history", "config",
+                                     "env_action_order", "dt", "step") if k in checkpoint}
+  meta["actor_wheel_vel"] = actor.actor_wheel_vel
+  iteration = checkpoint["step"]
+  del checkpoint
+
+  def build_env(kind, level):
+    cfg = evaluation_env_cfg(meta, level, kind)
+    cfg.scene.num_envs = 1
+    # Interactive playback continues through falls, contacts and course exits.
+    # mjlab disallows further steps after a termination with auto_reset=False.
+    cfg.auto_reset = False
+    cfg.terminations = {}
+    # Playback only needs the actor: training rewards/metrics are not consumed,
+    # and some D1 reward terms rebuild a terrain bridge from the reward manager.
+    cfg.rewards = {}
+    cfg.metrics = {}
+    cfg.observations.pop("critic", None)
+    cfg.seed = 0
+    cfg.episode_length_s = 1e9  # No automatic timed teleport during keyboard play.
+    cfg.commands["twist"] = keyboard_command_cfg(controls)
+    cfg.viewer.width, cfg.viewer.height = args.width, args.height
+    cfg.viewer.distance, cfg.viewer.elevation, cfg.viewer.azimuth = (
+        camera["distance"], camera["elevation"], camera["azimuth"])
+    new_env = ManagerBasedRlEnv(cfg=cfg, device=args.device,
+                                render_mode="rgb_array" if pg or args.video else None)
+    new_bridge = Go2WBridge(new_env, get_robot_spec(meta.get("robot", "go2w")))
+    if meta["env_action_order"] != new_bridge.to_env or abs(meta["dt"] - new_env.step_dt) > 1e-8:
+      new_env.close()
+      raise ValueError("Checkpoint action order/control timestep differs from this environment")
+    new_obs, _ = new_env.reset()
+    return new_env, new_bridge, new_obs
+
+  scene_keys = ({pg.K_1: "flat", pg.K_2: "up", pg.K_3: "down",
+                 pg.K_4: "platform", pg.K_5: "slope", pg.K_6: "rubble"} if pg else {})
+
+  def caption(kind, level):
+    return (f"Go2W {kind} L{level} | 1-6 terrain | [ ] level | "
+            "Arrows move | Q/E turn | Space stop | R reset | Esc quit")
 
   with ExitStack() as stack:
-    env = ManagerBasedRlEnv(cfg=cfg, device=args.device,
-                            render_mode="rgb_array" if pg or args.video else None)
-    stack.callback(env.close)
-    obs, _ = env.reset()
-    bridge = Go2WBridge(env)
-    if checkpoint["env_action_order"] != bridge.to_env or abs(checkpoint["dt"] - env.step_dt) > 1e-8:
-      raise ValueError("Checkpoint action order/control timestep differs from this environment")
+    current = {"env": None}
+    stack.callback(lambda: current["env"] is not None and current["env"].close())
+    env, bridge, obs = build_env(args.terrain_kind, args.terrain_level)
+    current["env"] = env
+    scene = {"kind": args.terrain_kind, "level": args.terrain_level}
+
+    def switch(new_kind, new_level):
+      nonlocal env, bridge, obs
+      if new_kind == scene["kind"] and new_level == scene["level"]:
+        return
+      controls.clear()
+      current["env"].close()
+      current["env"] = None
+      env, bridge, obs = build_env(new_kind, new_level)
+      current["env"] = env
+      scene["kind"], scene["level"] = new_kind, new_level
+      pg.display.set_caption(caption(new_kind, new_level))
+      print(f"Scene: {new_kind} L{new_level}", flush=True)
     if pg:
       stack.callback(pg.quit)
       # Open SDL only after MuJoCo initialization; SDL displays RGB in software.
       pg.display.init()
       pg.font.init()
       screen = pg.display.set_mode((args.width, args.height))
-      pg.display.set_caption("Go2W | Arrows move | Q/E turn | Space stop | R reset | Esc quit")
+      pg.display.set_caption(caption(args.terrain_kind, args.terrain_level))
       font = pg.font.Font(None, 22)
       clock = pg.time.Clock()
+      mouse = {"drag": False}
       key_names = {pg.K_UP: "up", pg.K_DOWN: "down", pg.K_LEFT: "left", pg.K_RIGHT: "right",
                    pg.K_q: "q", pg.K_e: "e", pg.K_SPACE: "space"}
     video = None
@@ -157,11 +200,10 @@ def main():
       args.video.parent.mkdir(parents=True, exist_ok=True)
       video = stack.enter_context(mediapy.VideoWriter(str(args.video), shape=(args.height, args.width),
                                                        fps=round(1 / env.step_dt)))
-    iteration = checkpoint["step"]
-    del checkpoint  # Drop optimizer/world-model tensors; inference uses actor only.
     print(f"Loaded Go2W iteration {iteration}: {args.checkpoint}", flush=True)
     print(f"One environment | {args.device} | {backend} | {env.step_dt:.3f}s control period", flush=True)
     print("Arrows: forward/back/strafe | Q/E: turn | release/Space: zero command | R: reset | Esc: quit", flush=True)
+    print("1-6: flat/up/down/platform/slope/rubble | [ ]: lower/raise terrain level", flush=True)
     print("Keyboard changes enter the next observation (one control-step latency).", flush=True)
     step, running = 0, True
     with torch.inference_mode():
@@ -176,10 +218,31 @@ def main():
               if event.key == pg.K_r:
                 controls.clear()
                 obs, _ = env.reset()
+              elif event.key in scene_keys:
+                switch(scene_keys[event.key], scene["level"])
+              elif event.key in (pg.K_LEFTBRACKET, pg.K_PAGEDOWN):
+                switch(scene["kind"], max(0, scene["level"] - 1))
+              elif event.key in (pg.K_RIGHTBRACKET, pg.K_PAGEUP):
+                switch(scene["kind"], min(5, scene["level"] + 1))
+              elif event.key in (pg.K_MINUS, pg.K_KP_MINUS):
+                controls.speed = max(.05, round(controls.speed - .1, 2))
+                print(f"Speed vx {controls.speed:.2f}", flush=True)
+              elif event.key in (pg.K_EQUALS, pg.K_PLUS, pg.K_KP_PLUS):
+                controls.speed = min(1.5, round(controls.speed + .1, 2))
+                print(f"Speed vx {controls.speed:.2f}", flush=True)
               elif event.key in key_names:
                 controls.keys.add(key_names[event.key])
             elif event.type == pg.KEYUP and event.key in key_names:
               controls.keys.discard(key_names[event.key])
+            elif event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
+              mouse["drag"] = True
+            elif event.type == pg.MOUSEBUTTONUP and event.button == 1:
+              mouse["drag"] = False
+            elif event.type == pg.MOUSEMOTION and mouse["drag"]:
+              camera["azimuth"] = (camera["azimuth"] - event.rel[0] * .4) % 360.
+              camera["elevation"] = max(-89., min(20., camera["elevation"] + event.rel[1] * .2))
+            elif event.type == pg.MOUSEWHEEL:
+              camera["distance"] = max(1., min(8., camera["distance"] - event.y * .2))
         if not running:
           break
         if args.demo:
@@ -192,6 +255,12 @@ def main():
         if not torch.isfinite(obs["actor"]).all():
           raise RuntimeError("Non-finite observation")
         if pg or video:
+          try:
+            cam = env._offline_renderer._cam
+            cam.azimuth, cam.elevation, cam.distance = (
+                camera["azimuth"], camera["elevation"], camera["distance"])
+          except AttributeError:
+            pass
           rgb = env.render()
           if video:
             video.add_image(rgb)
@@ -199,7 +268,9 @@ def main():
             pg.surfarray.blit_array(screen, rgb.swapaxes(0, 1))
             vx, vy, yaw = controls.command()
             actual = bridge.robot.data
-            lines = [f"Go2W model {iteration} | Arrows move | Q/E turn | Space stop | R reset | Esc exit",
+            lines = [f"Go2W model {iteration} | {scene['kind']} L{scene['level']} | 1-6 terrain, [ ] level",
+                     f"Speed vx {controls.speed:.2f} (- +) | drag orbit | wheel zoom",
+                     "Arrows move | Q/E turn | Space stop | R reset | Esc exit",
                      f"Command: vx {vx:+.2f}  vy {vy:+.2f} m/s  yaw {yaw:+.2f} rad/s",
                      f"Actual: vx {actual.root_link_lin_vel_b[0, 0]:+.2f}  vy {actual.root_link_lin_vel_b[0, 1]:+.2f}"
                      f"  yaw {actual.root_link_ang_vel_b[0, 2]:+.2f}"]
