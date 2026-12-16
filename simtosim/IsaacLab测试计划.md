@@ -261,3 +261,11 @@ cd /root/gpufree-data/go2w-supermimic
 实时 Actual 速度/位置显示、暂停/继续、重置本关、跟随相机（左右/俯仰/距离滑块；
 关闭跟随可用 Isaac Sim 视口鼠标自由看）、退出。IPC 走 `/tmp/isaac_d1_control.json`
 与 `/tmp/isaac_d1_status.json`，不影响无头评测。
+
+画面与调试可视化：
+- GUI（非 `--headless`）自动启用经典 Isaac Lab 外观：DDT_Lab 原版灯光 + `Shingles_01` 灰砖地面材质
+  （材质与贴图缓存在 `simtosim/outputs/isaac/classic_assets/`，取自 `~/.cache/ov`；缺失时退回灰色
+  PreviewSurface）。无头评测不变。
+- 开启 `base_velocity` 的 `debug_vis`：绿色箭头 = 指令 xy 速度，蓝色箭头 = 当前实际 xy 速度
+  （Isaac Lab 标准可视化；面板改速度时箭头同步变化）。
+- 重开后如果面板没出现：`/usr/bin/python3 simtosim/isaaclab/viewer_panel.py`。

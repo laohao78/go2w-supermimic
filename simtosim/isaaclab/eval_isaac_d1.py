@@ -26,6 +26,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent                      # go2w-supermimic repo
+CLASSIC_ASSETS = ROOT / "simtosim/outputs/isaac/classic_assets"
 for p in (str(HERE), str(HERE.parent)):
   if p not in sys.path:
     sys.path.insert(0, p)
@@ -71,6 +72,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import gymnasium as gym  # noqa: E402
 import isaaclab.sim as sim_utils  # noqa: E402
+from isaaclab.assets import AssetBaseCfg  # noqa: E402
 from isaaclab.terrains import TerrainImporterCfg  # noqa: E402
 from isaaclab.terrains.terrain_generator_cfg import TerrainGeneratorCfg  # noqa: E402
 from isaaclab.utils import configclass  # noqa: E402
@@ -133,6 +135,17 @@ def build_env_cfg(args, tread):
     cfg.seed = int(args.seed)
 
   kind, level = args.terrain_kind, int(args.terrain_level)
+  # Classic Isaac Lab look: DDT_Lab's original lights + Shingles_01 ground material.
+  gui = (not getattr(args, "headless", False)) or bool(getattr(args, "interactive", False))
+  shingles_mdl = CLASSIC_ASSETS / "Shingles_01.mdl"
+  if gui and shingles_mdl.exists():
+    classic_visual = sim_utils.MdlFileCfg(
+      mdl_path=str(shingles_mdl), project_uvw=True)
+  elif gui:
+    classic_visual = sim_utils.PreviewSurfaceCfg(
+      diffuse_color=(0.35, 0.35, 0.35), roughness=0.6)
+  else:
+    classic_visual = None
   # Robot starts at the same height as in MuJoCo training (0.46 m; down: +5h).
   cfg.scene.robot.init_state.pos = (0.0, 0.0, float(d1_spawn_height(kind, level)))
   # Remove the 0-8 ms actuator delay so the actuator matches the MuJoCo model.
@@ -174,7 +187,7 @@ def build_env_cfg(args, tread):
   cmd.rel_heading_envs = 0.0
   cmd.heading_command = False
   cmd.resampling_time_range = (1.0e9, 1.0e9)
-  cmd.debug_vis = False
+  cmd.debug_vis = bool(gui)          # green = commanded xy velocity, blue = actual
 
   # No reset during the rollout; judge success/lateral/fall in this script.
   cfg.episode_length_s = 1.0e9
@@ -241,9 +254,14 @@ def build_env_cfg(args, tread):
       physics_material=sim_utils.RigidBodyMaterialCfg(
         friction_combine_mode="multiply", restitution_combine_mode="multiply",
         static_friction=1.0, dynamic_friction=1.0),
+      visual_material=classic_visual,
       debug_vis=False,
     )
     cfg.scene.height_scanner = None
+  elif gui:
+    # Classic flat ground plane: grid plane with a light gray base color.
+    cfg.scene.terrain.visual_material = sim_utils.PreviewSurfaceCfg(
+      diffuse_color=(0.75, 0.75, 0.75), roughness=0.6)
   return cfg
 
 
@@ -292,6 +310,11 @@ def main():
     pieces = robot_pieces(robot, leg_indices, command)
     return history.observe(*pieces)
 
+  cmd_term = base.command_manager.get_term("base_velocity")
+
+  def sync_cmd_to_manager():
+    cmd_term.vel_command_b.copy_(cmd_buf)
+
   dt = base.step_dt
   if args_cli.seconds and args_cli.seconds > 0:
     max_steps = int(round(args_cli.seconds / dt))
@@ -309,7 +332,7 @@ def main():
   cur_kind, cur_level = kind, level
   paused = False
   follow = bool(args_cli.follow_cam)
-  cam = {"yaw": 0.0, "elev": 18.0, "dist": 2.8}
+  cam = {"yaw": 0.0, "elev": 30.0, "dist": 3.2}
   last_ctrl_seq = 0
   last_reset_id = 0
   done_wall = None
@@ -393,6 +416,7 @@ def main():
     if cmd is not None:
       cmd_buf[0] = torch.tensor([float(c) for c in cmd[:3]],
                                 dtype=torch.float32, device=device)
+      sync_cmd_to_manager()
     camv = data.get("cam")
     if camv is not None:
       cam = {"yaw": float(camv[0]), "elev": float(camv[1]), "dist": float(camv[2])}
@@ -410,6 +434,7 @@ def main():
       return "quit"
     return "ok"
 
+  sync_cmd_to_manager()
   if interactive:
     CTRL_PATH.unlink(missing_ok=True)
     teleport(cur_kind, cur_level)
