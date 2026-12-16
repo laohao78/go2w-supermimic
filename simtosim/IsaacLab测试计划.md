@@ -239,12 +239,64 @@ cd /root/gpufree-data/go2w-supermimic
 
 日志存于 `simtosim/outputs/isaac/`（gitignore）。
 
-### 8.6 未做 / 下一步
+### 8.6 NP3O 同口径 A/B（2026-12-16 完成）
 
-- NP3O 同口径 A/B（`eval_isaac_np3o.py`）：需要用 NP3O 自己的 obs/动作 wrapper +
-  同一赛道与成功判据，计划保留为阶段 D。
+脚本：`simtosim/isaaclab/eval_isaac_np3o.py`；NP3O 策略：DDT_Lab 部署包
+`deploy/D1_Rough_2026-11-14_13-57-54/exported/policy.pt`（对应 `model_5500.pt`，
+训练任务 `DDT-Velocity-Rough-D1-NP3O-v0`，训练只跑到地形等级 ~0.47/10 后中断）。
 
-### 8.7 交互式可视化（本地窗口 + Tk 控制面板）
+同一赛道几何（`terrain_d1` + `D1CourseSubTerrainCfg`，tread 0.30）、同一指令/出生扰动
+（x/y ±0.1 m、yaw ±0.08 rad）/成功判据/50 Hz/关闭随机化与执行器延迟；每个策略用
+**自己训练一致的执行器 + obs/action wrapper**，分别以各自默认配置评测：
+
+| 工况 | SuperMimic model_60000（§8，parity） | NP3O rough_5500 |
+|---|---|---|
+| flat 三轴 0.5/0.2/0.3 actual | 0.452 / 0.174 / 0.299 | 0.461 / 0.151 / 0.361 |
+| flat 三轴误差 vx/vy/wz | 0.048 / 0.030 / 0.049 | 0.039 / 0.049 / 0.061 |
+| up L2 @0.4（30 s） | 8/8 | 8/8 |
+| up L3 @0.4 | 8/8 | 8/8 |
+| up L4 @0.4（16 cm） | 8/8 | 8/8 |
+| up L5 @0.4（20 cm，seed 0/1/2） | 17/24（71%） | **1/8**（7 timeout，mean_x 1.48） |
+| up L5 @0.3（50 s） | 1/8 | 2/8 |
+| up L5 @0.6（30 s） | **8/8** | **0/8**（8 timeout，mean_x 0.96） |
+| down L5 @0.4 | 8/8 | 8/8 |
+| platform L5 @0.4 | 4/8（50%） | **8/8（100%）** |
+| slope L5 @0.4 | 8/8 | 8/8 |
+| rubble L5 @0.4（60 s，32 envs） | 6/32（19%） | **27/32（84%）**，5 timeout，mean_t 18.6 s |
+
+说明与结论：
+
+- NP3O 契约（与部署包 README 一致）：actions 16 维按腿交错
+  `[FL_hip, FL_thigh, FL_calf, FL_foot, FR..., RL..., RR...]`；腿 target = default + 0.25·a，
+  轮 target_vel = 5.0·a（无 tanh）；obs 57×10（ang_vel×0.25 | gravity |
+  cmd×(2,2,0.25) | dof_pos-default（轮置 0，交错序 16）| dof_vel×0.05（16）|
+  last_action（16））；`policy.pt` 输入当前帧 (N,57) + 结束于上一控制步的 10 帧历史
+  (N,10,57)（与 ROS 部署 `FSMState_RL` 的历史移位顺序一致），由环境
+  `observation_manager` 的 `(N,10,57)` buffer 取最新帧并维护历史缓冲。
+- 两个策略在平地三轴、down、slope、up≤16 cm 上都稳定；差异出现在两类地形：
+  - **20 cm 连续台阶**：SuperMimic 是专门在 v7 20 cm 台阶课程 + 0.30 tread 上
+    fine-tune 的，0.6 m/s 8/8；NP3O 训练课程只到 ~0.47/10 档，在 20 cm 第一级
+    （x≈1.0–1.5）就停住（timeout 而非摔倒）。
+  - **rubble 随机石块 / platform**：NP3O 训练于 Isaac Lab broad rough terrain
+    （大量随机起伏接触），rubble 84%、platform 100%；SuperMimic 是盲策略，rubble
+    在 mjlab 评测也只有 56%（Isaac 19%），platform 在 PhysX 尖边接触下 50%。
+- 两个策略的执行器模型不同（NP3O 用 DDT_Lab stock：轮 `τ=0.5u−0.5v`、腿 kd2；
+  SuperMimic parity：轮 `τ=0.5u−1.0v`、腿 kd5）；这是各自训练模型的一部分，不是
+  仅靠换执行器就能互换的公平点，详见 §8.1/§8.4。
+- 复现：
+  ```bash
+  /workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_np3o.py \
+    --headless --task DDT-Velocity-Rough-D1-NP3O-Play-v0 \
+    --terrain-kind up --terrain-level 5 --vx 0.4 --seconds 30 \
+    --num_envs 8 --spawn-rand 0.1 --seed 0
+  ```
+  日志：`simtosim/outputs/isaac/np3o_suite.log`。
+
+### 8.7 未做 / 下一步
+
+- 真机 / `ddt_ros2_control` 部署 wrapper（57×10 或我们把 SuperMimic 映射到 57×10/scale 35）。
+
+### 8.8 交互式可视化（本地窗口 + Tk 控制面板）
 
 ```bash
 # 终端 1：Isaac Sim GUI（36 个赛道预生成在一个世界里，切换=瞬移，不重建场景）
