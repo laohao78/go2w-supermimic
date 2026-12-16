@@ -6,3 +6,20 @@ checkpoints/
 *.pt
 
 simtosim/outputs/
+
+# D1 final policy + sim-to-sim outputs (needed to reproduce)
+!logs/
+logs/*
+!logs/d1_v7_tread30_probe/
+logs/d1_v7_tread30_probe/*
+!logs/d1_v7_tread30_probe/model_60000.pt
+!logs/d1_v7_tread30_probe/model_60000.onnx
+!logs/d1_v7_tread30_probe/model_60000.json
+!logs/d1_v7_tread30_probe/curves.png
+!simtosim/outputs/
+simtosim/outputs/*
+!simtosim/outputs/*.mp4
+!simtosim/outputs/isaac/
+simtosim/outputs/isaac/*
+!simtosim/outputs/isaac/classic_assets/
+!simtosim/outputs/isaac/classic_assets/**
