@@ -373,7 +373,10 @@ def run_viewer(sim, args):
     panel = tk.Frame(root, bg=bg, padx=10, pady=8)
     panel.pack(fill="both", expand=True)
     tk.Label(panel, text=f"Scene: {current.kind}  L{current.level}", bg=bg, fg=fg,
-             font=("DejaVu Sans", 12, "bold")).pack(anchor="w", pady=(0, 6))
+             font=("DejaVu Sans", 12, "bold")).pack(anchor="w", pady=(0, 2))
+    actual_var = tk.StringVar(value="Actual: vx +0.00  vy +0.00  wz +0.00")
+    tk.Label(panel, textvariable=actual_var, bg=bg, fg="#9c9c9c",
+             font=("DejaVu Sans", 10)).pack(anchor="w", pady=(0, 6))
     tf = tk.Frame(panel, bg=bg); tf.pack(fill="x")
     for i, kind in enumerate(kinds):
       opts = {"bg": "#338ced", "fg": "#191919"} if kind == current.kind else {}
@@ -423,6 +426,7 @@ def run_viewer(sim, args):
               ).pack(side="left", fill="x", expand=True)
     tk.Button(af, text="Quit", takefocus=0, command=lambda: state.__setitem__("quit", True)
               ).pack(side="left", fill="x", expand=True)
+    return actual_var
 
   while not state["quit"]:
     current = state["current"]
@@ -479,7 +483,7 @@ def run_viewer(sim, args):
 
     sliders = {}
     state["syncing"] = True
-    build_panel(current, req, sliders)
+    actual_var = build_panel(current, req, sliders)
     state["syncing"] = False
     def _stop_key(_event):
       stop_robot()
@@ -523,12 +527,16 @@ def run_viewer(sim, args):
               var.set(float(current.command[idx]))
               state["syncing"] = False
         s = current.state()
+        avx, avy = float(s["lin_vel_b"][0]), float(s["lin_vel_b"][1])
+        awz = float(s["ang_vel_b"][2])
+        if current.steps % 5 == 0:
+          actual_var.set(f"Actual: vx {avx:+.2f}  vy {avy:+.2f}  wz {awz:+.2f}")
         line1 = f"D1 native MuJoCo | {current.kind} L{current.level}"
         if text_in["mode"]:
           line2 = f"Input {text_in['name']}: {text_in['buf']}_   Enter=apply  Esc=cancel"
         else:
-          line2 = (f"vx {current.command[0]:+.2f}  vy {current.command[1]:+.2f}  "
-                   f"wz {current.command[2]:+.2f}")
+          line2 = (f"Cmd vx {current.command[0]:+.2f} vy {current.command[1]:+.2f} "
+                   f"wz {current.command[2]:+.2f} | Actual vx {avx:+.2f} vy {avy:+.2f} wz {awz:+.2f}")
         with viewer.lock():
           viewer.cam.lookat[:] = s["pos"]
           if (line1, line2) != last_text:
