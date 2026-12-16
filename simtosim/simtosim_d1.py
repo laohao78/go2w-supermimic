@@ -327,7 +327,7 @@ def run_viewer(sim, args):
   import tkinter as tk
   kinds = list(KINDS)
   K_1 = 49
-  K_RESET, K_PAUSE = 82, 32
+  K_RESET, K_SPACE, K_STOP, K_PAUSE = 82, 32, 83, 80
   K_MINUS, K_EQUAL = 45, 61
   K_LBRACKET, K_RBRACKET = 91, 93
   AXES = {84: ("vx", 0, -1.0, 1.5), 89: ("vy", 1, -0.6, 0.6), 85: ("wz", 2, -1.5, 1.5)}
@@ -340,6 +340,16 @@ def run_viewer(sim, args):
   root.geometry("+1260+60")
   root.configure(bg="#191919")
   root.attributes("-topmost", True)
+
+  def stop_robot():
+    state["current"].command[:] = 0.0
+    print("Stop: command -> 0", flush=True)
+
+  def toggle_pause():
+    req = state.get("req")
+    if req is not None:
+      req["paused"] = not req["paused"]
+      print("Paused" if req["paused"] else "Resumed", flush=True)
 
   def on_close():
     state["quit"] = True
@@ -356,7 +366,7 @@ def run_viewer(sim, args):
              font=("DejaVu Sans", 12, "bold")).pack(anchor="w", pady=(0, 6))
     tf = tk.Frame(panel, bg=bg); tf.pack(fill="x")
     for i, kind in enumerate(kinds):
-      tk.Button(tf, text=kind, width=7,
+      tk.Button(tf, text=kind, width=7, takefocus=0,
                 command=lambda k=kind: req.__setitem__("scene", (k, state["current"].level))
                 ).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
     for c in range(3):
@@ -365,9 +375,9 @@ def run_viewer(sim, args):
     def change_level(delta):
       lvl = max(0, min(5, state["current"].level + delta))
       req["scene"] = (state["current"].kind, lvl)
-    tk.Button(lf, text="level -", command=lambda: change_level(-1)).pack(side="left")
+    tk.Button(lf, text="level -", takefocus=0, command=lambda: change_level(-1)).pack(side="left")
     tk.Label(lf, text="  0..5  ", bg=bg, fg=fg).pack(side="left", expand=True)
-    tk.Button(lf, text="level +", command=lambda: change_level(1)).pack(side="right")
+    tk.Button(lf, text="level +", takefocus=0, command=lambda: change_level(1)).pack(side="right")
     def make_scale(name, idx, lo, hi):
       row = tk.Frame(panel, bg=bg); row.pack(fill="x", pady=1)
       tk.Label(row, text=name, width=3, bg=bg, fg=fg).pack(side="left")
@@ -391,20 +401,22 @@ def run_viewer(sim, args):
       sliders[0].set(float(value))
       state["syncing"] = False
     for speed in (0.2, 0.3, 0.4, 0.5, 0.6):
-      tk.Button(pf, text=f"{speed:.1f}", width=4,
+      tk.Button(pf, text=f"{speed:.1f}", width=4, takefocus=0,
                 command=lambda s=speed: set_vx(s)).pack(side="left", padx=1)
     af = tk.Frame(panel, bg=bg); af.pack(fill="x", pady=(6, 0))
-    tk.Button(af, text="Pause / Resume",
-              command=lambda: req.__setitem__("paused", not req["paused"])
+    tk.Button(af, text="Pause / Resume", takefocus=0, command=toggle_pause
               ).pack(side="left", fill="x", expand=True)
-    tk.Button(af, text="Reset", command=lambda: req.__setitem__("reset", True)
+    tk.Button(af, text="Stop", takefocus=0, command=stop_robot
               ).pack(side="left", fill="x", expand=True)
-    tk.Button(af, text="Quit", command=lambda: state.__setitem__("quit", True)
+    tk.Button(af, text="Reset", takefocus=0, command=lambda: req.__setitem__("reset", True)
+              ).pack(side="left", fill="x", expand=True)
+    tk.Button(af, text="Quit", takefocus=0, command=lambda: state.__setitem__("quit", True)
               ).pack(side="left", fill="x", expand=True)
 
   while not state["quit"]:
     current = state["current"]
     req = {"reset": False, "paused": False, "scene": None}
+    state["req"] = req
     text_in = {"mode": False, "name": None, "axis": 0, "lo": 0.0, "hi": 1.5, "buf": ""}
 
     def commit_input():
@@ -439,6 +451,8 @@ def run_viewer(sim, args):
         text_in.update(mode=True, name=name, axis=axis, lo=lo, hi=hi, buf="")
       elif keycode == K_RESET:
         req["reset"] = True
+      elif keycode in (K_SPACE, K_STOP):
+        cur.command[:] = 0.0
       elif keycode == K_PAUSE:
         req["paused"] = not req["paused"]
       elif keycode == K_MINUS:
@@ -454,6 +468,17 @@ def run_viewer(sim, args):
 
     sliders = {}
     build_panel(current, req, sliders)
+    def _stop_key(_event):
+      stop_robot()
+      return "break"
+    def _pause_key(_event):
+      toggle_pause()
+      return "break"
+    root.bind("<space>", _stop_key)
+    root.bind("<KeyPress-s>", _stop_key)
+    root.bind("<KeyPress-S>", _stop_key)
+    root.bind("<KeyPress-p>", _pause_key)
+    root.bind("<KeyPress-P>", _pause_key)
     started = time.monotonic()
     last_text = None
     with mjviewer.launch_passive(current.model, current.data, key_callback=key_callback) as viewer:
@@ -469,7 +494,7 @@ def run_viewer(sim, args):
       while viewer.is_running() and not state["quit"]:
         t0 = time.monotonic()
         root.update()
-        if state["quit"]:
+        if state["quit"] or req["scene"] is not None:
           break
         if limit and t0 - started >= limit:
           break
