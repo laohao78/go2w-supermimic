@@ -51,6 +51,9 @@ parser.add_argument("--spawn-rand", type=float, default=0.0,
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--trace", action="store_true")
 parser.add_argument("--dump-obs", action="store_true")
+parser.add_argument("--interactive", action="store_true",
+                    help="Live GUI control (all 36 course patches in one world, teleport switch, "
+                         "IPC via /tmp/isaac_d1_control.json + status json; use with viewer_panel.py)")
 parser.add_argument("--follow-cam", action="store_true",
                     help="Move the GUI viewport camera behind env 0 (use without --headless)")
 parser.add_argument("--loop", action="store_true",
@@ -80,7 +83,7 @@ from d1_contract_isaac import (  # noqa: E402
   D1History, LEG_JOINT_NAMES, WHEEL_JOINT_NAMES, leg_joint_indices, robot_pieces,
 )
 from d1_terrain_isaac import D1CourseSubTerrainCfg, reset_course_counter  # noqa: E402
-from terrain_d1 import STEP_HEIGHTS, spawn_height as d1_spawn_height  # noqa: E402
+from terrain_d1 import KINDS, STEP_HEIGHTS, spawn_height as d1_spawn_height  # noqa: E402
 
 
 def resolve_tread(checkpoint_path, override):
@@ -212,17 +215,25 @@ def build_env_cfg(args, tread):
     cfg.observations.critic = None
 
   # Terrain: plane for flat; exact D1 v7 course geometry for the other kinds.
-  if kind != "flat":
-    n = max(1, int(args.num_envs))
+  # Interactive mode builds all 6 x 6 patches (rows = level, cols = KINDS) in
+  # one world and teleports the robot between them.
+  if kind != "flat" or args.interactive:
+    if args.interactive:
+      num_rows, num_cols, sub_kind = 6, 6, "all"
+      diff_range = (0.0, 1.0)
+    else:
+      n = max(1, int(args.num_envs))
+      num_rows, num_cols, sub_kind = 1, n, kind
+      diff_range = (level / 5.0, level / 5.0)
     cfg.scene.terrain = TerrainImporterCfg(
       prim_path="/World/ground",
       terrain_type="generator",
       terrain_generator=TerrainGeneratorCfg(
         seed=int(args.seed), curriculum=False, size=(16.0, 16.0),
-        num_rows=1, num_cols=n,
-        difficulty_range=(level / 5.0, level / 5.0),
+        num_rows=num_rows, num_cols=num_cols,
+        difficulty_range=diff_range,
         sub_terrains={"d1course": D1CourseSubTerrainCfg(
-          kind=kind, tread=float(tread), proportion=1.0)},
+          kind=sub_kind, tread=float(tread), proportion=1.0)},
         use_cache=False, color_scheme="none",
       ),
       max_init_terrain_level=0,
@@ -237,12 +248,15 @@ def build_env_cfg(args, tread):
 
 
 def main():
+  interactive = bool(args_cli.interactive)
+  if interactive:
+    args_cli.num_envs = 1
   tread = resolve_tread(args_cli.checkpoint, args_cli.tread)
   kind, level = args_cli.terrain_kind, int(args_cli.terrain_level)
   print(f"[INFO] checkpoint={args_cli.checkpoint} task={args_cli.task} "
         f"terrain={kind} L{level} tread={tread} num_envs={args_cli.num_envs} "
         f"cmd=({args_cli.vx},{args_cli.vy},{args_cli.yaw}) "
-        f"spawn_rand={args_cli.spawn_rand}", flush=True)
+        f"spawn_rand={args_cli.spawn_rand} interactive={interactive}", flush=True)
 
   env_cfg = build_env_cfg(args_cli, tread)
   reset_course_counter()
@@ -268,58 +282,180 @@ def main():
   obs, _ = env.reset()
   history.reset()
 
+  num_envs = base.num_envs
+  cmd_buf = torch.tensor(
+    [[args_cli.vx, args_cli.vy, args_cli.yaw]],
+    dtype=torch.float32, device=device).repeat(num_envs, 1)
+
   def policy_obs():
-    command = base.command_manager.get_command("base_velocity")
+    command = cmd_buf
     pieces = robot_pieces(robot, leg_indices, command)
     return history.observe(*pieces)
-
-  obs_policy = policy_obs()
-  if args_cli.trace:
-    print(f"[TRACE] first obs shape={tuple(obs_policy.shape)} "
-          f"absmax={float(obs_policy.abs().max()):.3f}", flush=True)
 
   dt = base.step_dt
   if args_cli.seconds and args_cli.seconds > 0:
     max_steps = int(round(args_cli.seconds / dt))
   else:
     max_steps = 10**9
-  num_envs = base.num_envs
+
   outcomes = [None] * num_envs
   outcome_step = [None] * num_envs
   outcome_x = [None] * num_envs
   vel_samples = []
   tilt_limit = 1.2217304763960306    # 70 deg, same as MuJoCo/mjlab
   started = time.monotonic()
+  obs_policy = policy_obs()
+
+  cur_kind, cur_level = kind, level
+  paused = False
+  follow = bool(args_cli.follow_cam)
+  cam = {"yaw": 0.0, "elev": 18.0, "dist": 2.8}
+  last_ctrl_seq = 0
+  last_reset_id = 0
+  done_wall = None
+  last_status_t = 0.0
+  cur_iter = [0]
+  env_ids1 = torch.tensor([0], dtype=torch.long, device=device)
+  default_joint_pos = robot.data.default_joint_pos.clone()
+  CTRL_PATH = Path("/tmp/isaac_d1_control.json")
+  STATUS_PATH = Path("/tmp/isaac_d1_status.json")
 
   def follow_camera():
     p = robot.data.root_pos_w[0].detach().cpu().numpy()
     q = robot.data.root_quat_w[0].detach().cpu().numpy()
     yaw = math.atan2(2 * (q[0] * q[3] + q[1] * q[2]),
                      1 - 2 * (q[2] ** 2 + q[3] ** 2))
-    hx, hy = math.cos(yaw), math.sin(yaw)
-    eye = (float(p[0] - 2.8 * hx), float(p[1] - 2.8 * hy), float(p[2] + 1.1))
-    target = (float(p[0] + 0.8 * hx), float(p[1] + 0.8 * hy), float(p[2] + 0.1))
+    yaw += math.radians(cam["yaw"])
+    elev = math.radians(cam["elev"])
+    d = float(cam["dist"])
+    eye = (float(p[0] - d * math.cos(elev) * math.cos(yaw)),
+           float(p[1] - d * math.cos(elev) * math.sin(yaw)),
+           float(p[2] + d * math.sin(elev)))
+    target = (float(p[0]), float(p[1]), float(p[2] + 0.1))
     base.sim.set_camera_view(eye, target)
 
-  with torch.inference_mode():
-    if args_cli.follow_cam:
+  def teleport(new_kind, new_level):
+    nonlocal obs_policy, done_wall, cur_kind, cur_level
+    cur_kind, cur_level = new_kind, int(new_level)
+    origin = base.scene.terrain.terrain_origins[cur_level, KINDS.index(cur_kind)].clone()
+    base.scene.env_origins[0] = origin
+    z = float(d1_spawn_height(cur_kind, cur_level))
+    root_pos = origin + torch.tensor([0.0, 0.0, z], device=device, dtype=origin.dtype)
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device, dtype=origin.dtype)
+    robot.write_root_pose_to_sim(
+      torch.cat((root_pos.unsqueeze(0), quat), dim=-1), env_ids=env_ids1)
+    robot.write_root_velocity_to_sim(
+      torch.zeros((1, 6), device=device, dtype=origin.dtype), env_ids=env_ids1)
+    robot.write_joint_state_to_sim(
+      default_joint_pos[env_ids1], torch.zeros_like(default_joint_pos[env_ids1]),
+      env_ids=env_ids1)
+    robot.update(0.0)
+    history.reset()
+    for e in range(num_envs):
+      outcomes[e] = None
+      outcome_step[e] = None
+      outcome_x[e] = None
+    done_wall = None
+    obs_policy = policy_obs()
+
+  def write_status():
+    if not interactive:
+      return
+    off = (robot.data.root_pos_w[0] - base.scene.env_origins[0]).detach().cpu().numpy()
+    lin = robot.data.root_lin_vel_b[0].detach().cpu().numpy()
+    ang = robot.data.root_ang_vel_b[0].detach().cpu().numpy()
+    st = {
+      "kind": cur_kind, "level": int(cur_level),
+      "cmd": [round(float(v), 3) for v in cmd_buf[0].detach().cpu().numpy()],
+      "actual": [round(float(lin[0]), 3), round(float(lin[1]), 3),
+                 round(float(ang[2]), 3)],
+      "paused": bool(paused), "follow": bool(follow),
+      "cam": [float(cam["yaw"]), float(cam["elev"]), float(cam["dist"])],
+      "result": outcomes[0], "x": round(float(off[0]), 2),
+      "y": round(float(off[1]), 2), "z": round(float(off[2]), 2),
+      "t": round(float(cur_iter[0]) * dt, 2), "step": int(cur_iter[0]),
+    }
+    tmp = STATUS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False))
+    os.replace(tmp, STATUS_PATH)
+
+  def poll_control():
+    nonlocal last_ctrl_seq, last_reset_id, paused, follow, cam
+    try:
+      data = json.loads(CTRL_PATH.read_text())
+    except Exception:
+      return None
+    seq = int(data.get("seq", 0))
+    if seq == last_ctrl_seq:
+      return None
+    last_ctrl_seq = seq
+    cmd = data.get("cmd")
+    if cmd is not None:
+      cmd_buf[0] = torch.tensor([float(c) for c in cmd[:3]],
+                                dtype=torch.float32, device=device)
+    camv = data.get("cam")
+    if camv is not None:
+      cam = {"yaw": float(camv[0]), "elev": float(camv[1]), "dist": float(camv[2])}
+    follow = bool(data.get("follow", follow))
+    paused = bool(data.get("paused", paused))
+    kind_req = data.get("kind", cur_kind)
+    level_req = int(data.get("level", cur_level))
+    reset_id = int(data.get("reset", 0))
+    need_reset = (kind_req != cur_kind or level_req != cur_level
+                  or reset_id != last_reset_id)
+    last_reset_id = reset_id
+    if need_reset:
+      teleport(kind_req, level_req)
+    if data.get("quit"):
+      return "quit"
+    return "ok"
+
+  if interactive:
+    CTRL_PATH.unlink(missing_ok=True)
+    teleport(cur_kind, cur_level)
+    write_status()
+    if follow:
       follow_camera()
+  if args_cli.trace:
+    print(f"[TRACE] first obs shape={tuple(obs_policy.shape)} "
+          f"absmax={float(obs_policy.abs().max()):.3f}", flush=True)
+
+  step = 0
+  with torch.inference_mode():
     if args_cli.dump_obs:
       o0 = policy_obs()[0].detach().cpu().numpy()
       print(f"[DUMP] initial obs={o0.round(4).tolist()}", flush=True)
       a0 = actor(policy_obs())[0].detach().cpu().numpy()
       print(f"[DUMP] step0 action={a0.round(4).tolist()}", flush=True)
-    for i in range(max_steps):
+    while step < max_steps:
+      cur_iter[0] = step
+      if interactive:
+        if not simulation_app.is_running():
+          break
+        ev = poll_control()
+        if ev == "quit":
+          break
+        if paused:
+          simulation_app.update()
+          if follow:
+            follow_camera()
+          now = time.monotonic()
+          if now - last_status_t > 0.1:
+            write_status()
+            last_status_t = now
+          time.sleep(0.02)
+          continue
       action = actor(obs_policy)
       if not torch.isfinite(action).all():
         raise RuntimeError("Non-finite policy action")
-      if args_cli.dump_obs and i == 0:
+      if args_cli.dump_obs and step == 0:
         print(f"[DUMP] first action={action[0].detach().cpu().numpy().round(4).tolist()}", flush=True)
       history.set_action(action)
       step_out = env.step(action)
-      if args_cli.dump_obs and i in (0, 1, 25, 100):
+      step += 1
+      if args_cli.dump_obs and step - 1 in (0, 1, 25, 100):
         am = base.action_manager
-        print(f"[DUMP] i={i} cmd={base.command_manager.get_command('base_velocity')[0].tolist()} "
+        print(f"[DUMP] i={step - 1} cmd={base.command_manager.get_command('base_velocity')[0].tolist()} "
               f"processed={am.get_term('joint_pos').processed_actions[0].tolist()} "
               f"wheel_tgt={am.get_term('wheel_vel').processed_actions[0].tolist()} "
               f"wheel_vel={robot.data.joint_vel[0, 12:].tolist()} "
@@ -329,12 +465,12 @@ def main():
       lin = robot.data.root_lin_vel_b
       ang = robot.data.root_ang_vel_b
       gz = robot.data.projected_gravity_b[:, 2]
-      if args_cli.trace and (i % 25 == 0 or i == max_steps - 1):
-        print(f"[TRACE] i={i:4d} t={i * dt:5.2f}s "
+      if args_cli.trace and ((step - 1) % 25 == 0 or step == max_steps):
+        print(f"[TRACE] i={step - 1:4d} t={(step - 1) * dt:5.2f}s "
               f"off=({float(off[0,0]):+.2f},{float(off[0,1]):+.2f}) "
               f"z={float(off[0,2]):+.2f} lin=({float(lin[0,0]):+.2f},{float(lin[0,1]):+.2f}) "
               f"wz={float(ang[0,2]):+.2f}", flush=True)
-      if kind == "flat":
+      if not interactive and kind == "flat":
         vel_samples.append(torch.stack((lin[:, 0], lin[:, 1], ang[:, 2]), -1).detach().cpu())
       else:
         tilt = torch.acos((-gz).clamp(-1.0, 1.0))
@@ -351,32 +487,39 @@ def main():
               outcomes[e] = "success"
             else:
               outcomes[e] = "back"
-            outcome_step[e] = i + 1
+            outcome_step[e] = step
             outcome_x[e] = float(off[e, 0])
-        if all(o is not None for o in outcomes):
-          if args_cli.loop:
-            env.reset()
-            history.reset()
-            outcomes = [None] * num_envs
-            outcome_step = [None] * num_envs
-            outcome_x = [None] * num_envs
-            obs_policy = policy_obs()
-            continue
+        if interactive:
+          if outcomes[0] is not None:
+            if done_wall is None:
+              done_wall = time.monotonic()
+            elif time.monotonic() - done_wall > 1.5:
+              teleport(cur_kind, cur_level)
+              write_status()
+          else:
+            done_wall = None
+        elif all(o is not None for o in outcomes):
           break
-      if args_cli.follow_cam:
+      if follow:
         follow_camera()
       obs_policy = policy_obs()
-      if args_cli.loop and not simulation_app.is_running():
+      if interactive:
+        now = time.monotonic()
+        if now - last_status_t > 0.1:
+          write_status()
+          last_status_t = now
+      elif args_cli.loop and not simulation_app.is_running():
         break
 
   off = (robot.data.root_pos_w - base.scene.env_origins).detach().cpu().numpy()
   summary = {
-    "engine": "isaaclab", "terrain": kind, "level": level, "tread": tread,
+    "engine": "isaaclab", "terrain": cur_kind if interactive else kind,
+    "level": int(cur_level if interactive else level), "tread": tread,
     "num_envs": num_envs, "seconds": args_cli.seconds,
-    "cmd": [args_cli.vx, args_cli.vy, args_cli.yaw], "steps": i + 1,
-    "wall_s": round(time.monotonic() - started, 2),
+    "cmd": [round(float(v), 3) for v in cmd_buf[0].detach().cpu().numpy()],
+    "steps": step, "wall_s": round(time.monotonic() - started, 2),
   }
-  if kind == "flat":
+  if kind == "flat" and not interactive:
     arr = torch.cat(vel_samples, 0).numpy()
     skip_rows = 100 * num_envs            # skip 2 s like the mjlab 3-axis eval
     if len(arr) > skip_rows + 20 * num_envs:

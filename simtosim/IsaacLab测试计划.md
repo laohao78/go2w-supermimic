@@ -243,3 +243,21 @@ cd /root/gpufree-data/go2w-supermimic
 
 - NP3O 同口径 A/B（`eval_isaac_np3o.py`）：需要用 NP3O 自己的 obs/动作 wrapper +
   同一赛道与成功判据，计划保留为阶段 D。
+
+### 8.7 交互式可视化（本地窗口 + Tk 控制面板）
+
+```bash
+# 终端 1：Isaac Sim GUI（36 个赛道预生成在一个世界里，切换=瞬移，不重建场景）
+cd /root/gpufree-data/go2w-supermimic
+/workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_d1.py \
+  --task DDT-Velocity-Flat-D1-Play-v0 --interactive --terrain-kind up \
+  --terrain-level 5 --vx 0.6 --vy 0 --yaw 0 --seconds 0 --spawn-rand 0 --follow-cam
+
+# 终端 2：Tk 控制面板（系统 python3）
+/usr/bin/python3 simtosim/isaaclab/viewer_panel.py
+```
+
+面板可实时改：地形 6 种 + 等级 0–5、vx/vy/wz 滑块与 0.3/0.4/0.6/1.0/Stop 预设、
+实时 Actual 速度/位置显示、暂停/继续、重置本关、跟随相机（左右/俯仰/距离滑块；
+关闭跟随可用 Isaac Sim 视口鼠标自由看）、退出。IPC 走 `/tmp/isaac_d1_control.json`
+与 `/tmp/isaac_d1_status.json`，不影响无头评测。

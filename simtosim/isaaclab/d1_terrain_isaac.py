@@ -16,7 +16,7 @@ from isaaclab.utils import configclass
 HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
   sys.path.insert(0, str(HERE.parent))
-from terrain_d1 import course_boxes, mjlab_rubble_boxes  # noqa: E402
+from terrain_d1 import KINDS, course_boxes, mjlab_rubble_boxes  # noqa: E402
 
 # The terrain generator calls the sub-terrain function once per cell in order.
 # Rubble layouts cycle over mjlab's 4 generator rows (num_rows=4, seed=cfg.seed).
@@ -120,27 +120,39 @@ def _axis_aligned_union_surface(boxes):
 
 
 def d1_course_function(difficulty, cfg):
-  """Isaac Lab SubTerrainBaseCfg function: returns ([trimesh], origin)."""
-  level = int(round(float(difficulty) * 5))
-  level = max(0, min(5, level))
+  """Isaac Lab SubTerrainBaseCfg function: returns ([trimesh], origin).
+
+  ``cfg.kind == "all"`` builds a 6x6 grid (rows = level 0..5, cols = KINDS)
+  for the interactive viewer, selected by the per-cell call counter.
+  """
+  seed = int(getattr(cfg, "seed", 0) or 0)
+  cell = _COURSE_CELL["n"]
+  _COURSE_CELL["n"] += 1
+  if cfg.kind == "all":
+    kind = KINDS[cell % 6]
+    level = int(cell // 6) % 6
+  else:
+    kind = cfg.kind
+    level = int(round(float(difficulty) * 5))
+    level = max(0, min(5, level))
   sx, sy = float(cfg.size[0]), float(cfg.size[1])
   ox, oy = sx / 2.0, sy / 2.0
   vertices, faces = [], []
   # Base slab with its top at z = 0 (matches the MuJoCo ground plane).
   _append_box(vertices, faces, (ox, oy, -0.1), (sx, sy, 0.2))
-  seed = int(getattr(cfg, "seed", 0) or 0)
-  cell = _COURSE_CELL["n"]
-  _COURSE_CELL["n"] += 1
-  if cfg.kind == "rubble":
-    boxes = mjlab_rubble_boxes(level, seed=seed, num_rows=4, row=cell % 4)
+  if kind == "rubble":
+    if cfg.kind == "all":
+      boxes = course_boxes("rubble", level, tread=float(cfg.tread), seed=seed + level)
+    else:
+      boxes = mjlab_rubble_boxes(level, seed=seed, num_rows=4, row=cell % 4)
   else:
-    boxes = course_boxes(cfg.kind, level, tread=float(cfg.tread), seed=seed)
+    boxes = course_boxes(kind, level, tread=float(cfg.tread), seed=seed)
   shifted = []
   for box in boxes:
     x, y, z = box["pos"]
     shifted.append({"pos": (x + ox, y + oy, z), "size": box["size"],
                     "quat": box["quat"]})
-  axis_aligned = cfg.kind in ("up", "down", "platform")
+  axis_aligned = kind in ("flat", "up", "down", "platform")
   if axis_aligned:
     slab = {"pos": (ox, oy, -0.1), "size": (sx, sy, 0.2), "quat": (1., 0., 0., 0.)}
     verts, faces = _axis_aligned_union_surface([slab] + shifted)
