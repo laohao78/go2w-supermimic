@@ -269,3 +269,17 @@ cd /root/gpufree-data/go2w-supermimic
 - 开启 `base_velocity` 的 `debug_vis`：绿色箭头 = 指令 xy 速度，蓝色箭头 = 当前实际 xy 速度
   （Isaac Lab 标准可视化；面板改速度时箭头同步变化）。
 - 重开后如果面板没出现：`/usr/bin/python3 simtosim/isaaclab/viewer_panel.py`。
+
+无头视频录制（chase-cam 960×720@50fps，model_60000，经典 Shingles 材质 + 绿/蓝速度箭头）：
+
+```bash
+/workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_d1.py \
+  --headless --enable_cameras --task DDT-Velocity-Flat-D1-Play-v0 \
+  --terrain-kind up --terrain-level 5 --vx 0.6 --vy 0 --yaw 0 \
+  --seconds 30 --num_envs 1 --spawn-rand 0 --seed 0 \
+  --video simtosim/outputs/up_L5_0.6_isaaclab.mp4
+```
+
+同工况原生 MuJoCo 视频（`simtosim_d1.py --video`，已修正为后方 chase cam）：
+`simtosim/outputs/up_L5_0.6_mujoco.mp4`（610 帧，success 12.2 s）；
+Isaac Lab：`simtosim/outputs/up_L5_0.6_isaaclab.mp4`（600 帧，success 12.0 s）。

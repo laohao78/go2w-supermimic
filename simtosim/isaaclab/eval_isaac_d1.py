@@ -52,6 +52,11 @@ parser.add_argument("--spawn-rand", type=float, default=0.0,
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--trace", action="store_true")
 parser.add_argument("--dump-obs", action="store_true")
+parser.add_argument("--video", type=str, default=None,
+                    help="Write a chase-cam mp4 (use with --headless --enable_cameras)")
+parser.add_argument("--video-width", type=int, default=960)
+parser.add_argument("--video-height", type=int, default=720)
+parser.add_argument("--video-fps", type=int, default=50)
 parser.add_argument("--interactive", action="store_true",
                     help="Live GUI control (all 36 course patches in one world, teleport switch, "
                          "IPC via /tmp/isaac_d1_control.json + status json; use with viewer_panel.py)")
@@ -136,7 +141,8 @@ def build_env_cfg(args, tread):
 
   kind, level = args.terrain_kind, int(args.terrain_level)
   # Classic Isaac Lab look: DDT_Lab's original lights + Shingles_01 ground material.
-  gui = (not getattr(args, "headless", False)) or bool(getattr(args, "interactive", False))
+  gui = ((not getattr(args, "headless", False))
+         or bool(getattr(args, "interactive", False)) or bool(getattr(args, "video", None)))
   shingles_mdl = CLASSIC_ASSETS / "Shingles_01.mdl"
   if gui and shingles_mdl.exists():
     classic_visual = sim_utils.MdlFileCfg(
@@ -267,7 +273,7 @@ def build_env_cfg(args, tread):
 
 def main():
   interactive = bool(args_cli.interactive)
-  if interactive:
+  if interactive or args_cli.video:
     args_cli.num_envs = 1
   tread = resolve_tread(args_cli.checkpoint, args_cli.tread)
   kind, level = args_cli.terrain_kind, int(args_cli.terrain_level)
@@ -445,6 +451,51 @@ def main():
     print(f"[TRACE] first obs shape={tuple(obs_policy.shape)} "
           f"absmax={float(obs_policy.abs().max()):.3f}", flush=True)
 
+  cam_sensor = None
+  ffmpeg_proc = None
+  if args_cli.video:
+    if not getattr(args_cli, "enable_cameras", False):
+      raise RuntimeError("--video requires --enable_cameras (with --headless)")
+    from isaaclab.sensors.camera import Camera, CameraCfg
+    import subprocess
+    cam_sensor = Camera(CameraCfg(
+      prim_path="/World/chase_camera",
+      update_period=0.0,
+      height=int(args_cli.video_height), width=int(args_cli.video_width),
+      data_types=["rgb"],
+      spawn=sim_utils.PinholeCameraCfg(
+        focal_length=18.0, focus_distance=400.0,
+        horizontal_aperture=20.955, clipping_range=(0.05, 200.0)),
+    ))
+    if not cam_sensor.is_initialized:
+      cam_sensor._initialize_callback(None)
+    video_path = Path(args_cli.video)
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_proc = subprocess.Popen(
+      ["ffmpeg", "-y", "-loglevel", "error",
+       "-f", "rawvideo", "-pix_fmt", "rgb24",
+       "-s", f"{int(args_cli.video_width)}x{int(args_cli.video_height)}",
+       "-r", str(int(args_cli.video_fps)), "-i", "-",
+       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+       str(video_path)],
+      stdin=subprocess.PIPE)
+
+  def set_video_camera():
+    p = robot.data.root_pos_w[0].detach().cpu().numpy()
+    q = robot.data.root_quat_w[0].detach().cpu().numpy()
+    yaw = math.atan2(2 * (q[0] * q[3] + q[1] * q[2]),
+                     1 - 2 * (q[2] ** 2 + q[3] ** 2))
+    elev = math.radians(20.0)
+    d = 3.0
+    eye = (float(p[0] - d * math.cos(elev) * math.cos(yaw)),
+           float(p[1] - d * math.cos(elev) * math.sin(yaw)),
+           float(p[2] + d * math.sin(elev)))
+    target = (float(p[0]), float(p[1]), float(p[2] + 0.1))
+    cam_sensor.set_world_poses_from_view(
+      torch.tensor([eye], device=device, dtype=torch.float32),
+      torch.tensor([target], device=device, dtype=torch.float32))
+
+  video_frames = 0
   step = 0
   with torch.inference_mode():
     if args_cli.dump_obs:
@@ -476,8 +527,15 @@ def main():
       if args_cli.dump_obs and step == 0:
         print(f"[DUMP] first action={action[0].detach().cpu().numpy().round(4).tolist()}", flush=True)
       history.set_action(action)
+      if cam_sensor is not None:
+        set_video_camera()
       step_out = env.step(action)
       step += 1
+      if cam_sensor is not None:
+        cam_sensor.update(dt=float(dt))
+        frame = cam_sensor.data.output["rgb"][0, ..., :3].detach().cpu().numpy()
+        ffmpeg_proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+        video_frames += 1
       if args_cli.dump_obs and step - 1 in (0, 1, 25, 100):
         am = base.action_manager
         print(f"[DUMP] i={step - 1} cmd={base.command_manager.get_command('base_velocity')[0].tolist()} "
@@ -571,6 +629,11 @@ def main():
       "mean_success_t": round(float(np.mean(times)), 2) if times else None,
       "mean_x": round(float(np.mean(outcome_x)), 2),
     })
+  if ffmpeg_proc is not None:
+    ffmpeg_proc.stdin.close()
+    ffmpeg_proc.wait()
+    summary["video"] = str(args_cli.video)
+    summary["frames"] = video_frames
   print("ISAAC_RESULT " + json.dumps(summary, ensure_ascii=False), flush=True)
   env.close()
 

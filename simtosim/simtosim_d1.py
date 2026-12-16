@@ -301,7 +301,7 @@ def run_episode(sim, seconds=30.0, video=None, width=960, height=720, fps=50,
       if renderer is not None and i % render_every == 0:
         if chase:
           cam.lookat[:] = s["pos"]
-          cam.azimuth = (-math.degrees(s["heading"])) % 360.0
+          cam.azimuth = (math.degrees(s["heading"]) + 180.0) % 360.0
           cam.elevation = -12.0
           cam.distance = 3.2
         renderer.update_scene(sim.data, camera=cam)
