@@ -105,16 +105,15 @@
 
 ## 5. 风险 / 检查清单
 
-- [ ] 动作 scale 覆盖：hip 0.25 / thigh 0.6 / calf 0.8，轮 35（DDT_Lab 默认 0.25/5.0）
-- [ ] 默认姿态：thigh 0.8 / calf -1.5 / hip 0（foot 的 -1.5 偏移对速度控制无影响）
-- [ ] obs 不缩放、顺序正确；历史 term-major、首帧填满
-- [ ] command 是 body frame 的 vx/vy/yaw-rate；关掉 heading 控制器
-- [ ] 无非轮碰撞终止、无非法接触终止；保留 70° 摔倒；success 判据按我们的课程
-- [ ] 地形用盒网格（保留 20 cm 直立面和 0.30 m 踏步）；tread 从 checkpoint config 取
-- [ ] 摩擦/接触参数差异（穆乔摩擦 0.4 vs PhysX 组合规则）、执行器模型差异（armature/
-  frictionloss/关节 damping）记录在案
-- [ ] 物理步长（PhysX 常见 1/120 或 1/200）与控制 50 Hz 的 decimation 对应
-- [ ] 多 env 时地形位置/原点偏移与判据相对出生点的换算
+- [x] 动作 scale 覆盖：hip 0.25 / thigh 0.6 / calf 0.8，轮 35（DDT_Lab 默认 0.25/5.0）
+- [x] 默认姿态：thigh 0.8 / calf -1.5 / hip 0（foot 的 -1.5 偏移对速度控制无影响）
+- [x] obs 不缩放、顺序正确；历史 5 帧按 term 分组、每组帧优先（旧→新）、首帧填满
+- [x] command 是 body frame 的 vx/vy/yaw-rate；关掉 heading 控制器
+- [x] 无非轮碰撞终止、无非法接触终止；保留 70° 摔倒；success 判据按我们的课程
+- [x] 地形用盒网格（保留 20 cm 直立面和 0.30 m 踏步）；tread 从 checkpoint config 取
+- [x] 摩擦/接触参数差异、执行器模型差异记录在案（见 §8）
+- [x] 物理步长 sim dt 0.005 × decimation 4 = 0.02 s（50 Hz）
+- [x] 多 env 时地形位置/原点偏移与判据相对出生点的换算
 
 ## 6. 预期与判读
 
@@ -130,3 +129,117 @@
 - `simtosim/isaaclab/` 下的脚本；
 - `simtosim/outputs/isaac/` 的评测表格/日志（由 `.gitignore` 忽略）；
 - 本文档的“结果”小节 + `simtosim/部署计划.md` 的链接。
+
+
+## 8. 结果（2026-12-16）
+
+实现：`simtosim/isaaclab/{d1_actor.py,d1_contract_isaac.py,d1_terrain_isaac.py,eval_isaac_d1.py}`。
+环境：Isaac Sim 5.1 / Isaac Lab 2.3.2 / DDT_Lab，torch 2.7.0+cu128，RTX 4090。
+策略：`logs/d1_v7_tread30_probe/model_60000.pt`（直接加载 `ckpt["actor"]`，tread=0.30）。
+
+### 8.1 对齐过程中修掉的三个问题
+
+1. **观测历史布局（契约 bug）**：torch 版最初把每个 term 的 5 帧按“维度优先”拼
+   （`[w0(t-4..t), w1(t-4..t), ...]`），机器人直接塌地（z 0.46→0.20）。
+   训练 `push_history` 与已验证的 numpy `D1Observation` 都是**帧优先**
+   （`[帧t-4 的 w 维, 帧t-3 的 w 维, ...]`）。修正后正常行走、速度正确。
+2. **轮执行器动力学（引擎/资产差异）**：
+   - mjlab 训练模型（`robot.xml` + `BuiltinVelocityActuatorCfg`）：
+     `<velocity kv=0.5>` + 轮关节 XML `damping=0.5` → `τ = 0.5u − 1.0v`；
+   - DDT_Lab stock：URDF `damping=0.005` 被 ImplicitActuator `damping=0.5` 覆盖
+     → `τ = 0.5u − 0.5v`；腿的被动 `damping=3.0 / frictionloss=0.589` 也被
+     URDF 的 `0.05 / 0.15` + `DelayedPDActuator damping=2.0` 替代。
+   - stock 下 flat 三轴 vx 跑到 1.058（err 0.558）；在原生 MuJoCo 里把轮被动阻尼
+     去掉也复现 0.98 m/s，确认是轮阻尼而不是观测/动作错误。
+   - eval 默认进入 **parity 模式**：轮 implicit damping=1.0、动作目标减半
+     （scale 17.5 / clip 25 = `0.5 × clip(35a, 50)`），得到与训练完全相同的
+     `τ = 0.5u − 1.0v`；腿 `damping=5.0`（kd 2 + 关节 3 折叠）、`friction=0.589`。
+     `--stock-actuators` 可切回 DDT_Lab 原生执行器配置做对比。
+3. **地形网格 + 工程问题**：
+   - 初始直接输出重叠盒子的全部三角面，up L5 @0.4 只有 1/8（机器人卡在第 5 级
+     20 cm 立面并横向偏出）；对 up/down/platform 改成轴对齐并集的**外表面网格**
+     （只输出外露面，无内部/共面重叠三角形），up L5 @0.4 升到 5/8（多 seed 合计 17/24）；
+     slope/rubble 保留原盒子网格。
+   - DDT_Lab 的 reward 配置引用被删掉的 `height_scanner`，`gym.make` 抛错；eval 里
+     `cfg.rewards = None`。headless 下 `simulation_app.close()` 可能卡在 `render()`，
+     脚本 flush 输出后 `os._exit`。
+
+### 8.2 flat 三轴（cmd 0.5 / 0.2 / 0.3，10 s）
+
+| 引擎 / 配置 | actual vx/vy/wz | 误差 vx/vy/wz |
+|---|---|---|
+| Isaac Lab（默认 parity 模式） | 0.452 / 0.174 / 0.299 | 0.048 / 0.030 / 0.049 |
+| Isaac Lab（`--stock-actuators`） | 1.058 / 0.204 / 0.329 | 0.558 / 0.042 / 0.104 |
+| 原生 MuJoCo（`eval_d1.py`） | 0.493 / 0.169 / 0.279 | 0.017 / 0.036 / 0.031 |
+
+### 8.3 地形（tread 0.30，出生扰动 x/y ±0.1 m、yaw ±0.08 rad）
+
+Isaac 为多 env 并行（每 env 一个 16×16 m 赛道 cell），除注明外 8 envs；
+rubble 32 envs（每个 env 依次轮换 mjlab 4 行布局 × 8 次出生扰动）。MuJoCo 列为同机
+用 `eval_d1.py --seed 0` 重新跑的一组参考。
+
+| 工况 | Isaac Lab（parity） | 原生 MuJoCo |
+|---|---|---|
+| up L2 @0.4（30 s） | 8/8 | 8/8 |
+| up L3 @0.4 | 8/8 | 8/8 |
+| up L4 @0.4 | 8/8 | 8/8 |
+| up L5 @0.4（seed 0/1/2 各 8 envs） | 5/8, 5/8, 7/8 = 17/24（71%） | 8/8 |
+| up L5 @0.3（50 s） | 1/8 | 7/8 |
+| up L5 @0.6 | 8/8 | 8/8 |
+| down L5 @0.4 | 8/8 | 8/8 |
+| slope L5 @0.4 | 8/8 | 8/8 |
+| platform L5 @0.4 | 4/8（50%） | 7/8（88%） |
+| rubble L5 @0.4（60 s） | 6/32（19%） | 7/32（22%） |
+| 直线 flat 0.4/0/0（10 s） | 0.390 / 0.001 / 0.002 | 0.381 / −0.000 / −0.002 |
+
+注：MuJoCo 这组实测 rubble 为 7/32、时间和随机性相关；`simtosim/部署计划.md` 里早先
+的 13/32 是另一组试验采样，同协议下跨引擎对照以本表为准。
+
+### 8.4 误差归因
+
+- 契约（obs/action/command/历史）验证一致：reset 后 245 维 obs 与 MuJoCo 初始 obs
+  逐元素相同，step0 action 与 ONNX 输出逐元素相同；flat/规则地形（L2–L4、down、
+  slope、up@0.6）基本一致。
+- 剩余差异集中在 **20 cm 尖边接触临界**：
+  - up L5 @0.4/@0.3：轨迹在 ~7 s 前与 MuJoCo 基本重合（x≈2.1, z≈1.32），之后
+    PhysX 在最后一级 20 cm 立面/台阶顶部的接触让横向漂移稍大（同 x 处 y 多
+    ~0.1–0.2 m），越过 x=5.4 前先触发 |y|>2.7 → 记录为 lateral（不是摔倒/契约崩）。
+    0.6 m/s 通过更快所以 8/8。
+  - platform（两次跨越 20 cm 台阶）：88% → 50%，同样是尖边接触敏感。
+  - rubble：19% vs 22%，与 MuJoCo 持平；相对 mjlab 的 56% 主要是 sampled 布局/试验
+    差异（mjlab 原始评测为 20 组不同随机布局的统计）。
+- stock 执行器下 flat 明显失真（1.058 vs 0.5），说明**部署到 Isaac Lab 时若沿用
+  DDT_Lab 默认轮 damping=0.5，必须先改执行器或重训**；本次训练/部署模型（原生
+  MuJoCo 与 ONNX）对应的是 `τ = 0.5u − 1.0v`。
+
+### 8.5 复现命令
+
+```bash
+cd /root/gpufree-data/go2w-supermimic
+# flat 三轴
+/workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_d1.py \
+  --headless --task DDT-Velocity-Flat-D1-Play-v0 --terrain-kind flat \
+  --vx 0.5 --vy 0.2 --yaw 0.3 --seconds 10 --num_envs 1
+
+# 地形（例：up L5 @0.4，8 envs，出生扰动）
+/workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_d1.py \
+  --headless --task DDT-Velocity-Flat-D1-Play-v0 --terrain-kind up \
+  --terrain-level 5 --vx 0.4 --vy 0 --yaw 0 --seconds 30 \
+  --num_envs 8 --spawn-rand 0.1 --seed 0
+
+# rubble 32 envs（4 种布局 × 8 次扰动）
+/workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_d1.py \
+  --headless --task DDT-Velocity-Flat-D1-Play-v0 --terrain-kind rubble \
+  --terrain-level 5 --vx 0.4 --vy 0 --yaw 0 --seconds 60 \
+  --num_envs 32 --spawn-rand 0.1 --seed 0
+
+# 对照 DDT_Lab 原生执行器（flat 会跑到 1.06 m/s）
+... --terrain-kind flat --stock-actuators
+```
+
+日志存于 `simtosim/outputs/isaac/`（gitignore）。
+
+### 8.6 未做 / 下一步
+
+- NP3O 同口径 A/B（`eval_isaac_np3o.py`）：需要用 NP3O 自己的 obs/动作 wrapper +
+  同一赛道与成功判据，计划保留为阶段 D。

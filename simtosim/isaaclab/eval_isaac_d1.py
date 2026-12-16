@@ -1,0 +1,389 @@
+"""Evaluate the D1 SuperMimic policy in DDT_Lab's Isaac Lab D1 environment.
+
+Run with Isaac Lab's launcher, e.g.:
+  /workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_d1.py --headless \
+    --task DDT-Velocity-Flat-D1-Play-v0 --terrain-kind flat \
+    --vx 0.5 --vy 0.2 --yaw 0.3 --seconds 10
+
+The script replaces DDT_Lab's D1 action/observation contract with our training
+contract (hip .25 / thigh .6 / calf .8, wheel 35; 49x5 frame-major-per-term
+history), disables training randomisation, and evaluates on the flat plane or on
+our exact D1 v7 course geometry (terrain_d1.py) built as an Isaac Lab sub-terrain.
+
+By default the actuators are adjusted to reproduce the mjlab training model
+(wheels: tau = 0.5*u - 1.0*v; legs: kd 5.0 / friction 0.589). Pass
+--stock-actuators to keep DDT_Lab's stock D1 actuators (wheels tau = 0.5u - 0.5v).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent                      # go2w-supermimic repo
+for p in (str(HERE), str(HERE.parent)):
+  if p not in sys.path:
+    sys.path.insert(0, p)
+
+from isaaclab.app import AppLauncher
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--task", type=str, default="DDT-Velocity-Flat-D1-Play-v0")
+parser.add_argument("--num_envs", type=int, default=1)
+parser.add_argument("--checkpoint", type=str,
+                    default=str(ROOT / "logs/d1_v7_tread30_probe/model_60000.pt"))
+parser.add_argument("--terrain-kind", type=str, default="flat",
+                    choices=("flat", "up", "down", "platform", "slope", "rubble"))
+parser.add_argument("--terrain-level", type=int, default=0, choices=range(6))
+parser.add_argument("--tread", type=float, default=None,
+                    help="Stair tread override; default from checkpoint config")
+parser.add_argument("--vx", type=float, default=0.0)
+parser.add_argument("--vy", type=float, default=0.0)
+parser.add_argument("--yaw", type=float, default=0.0)
+parser.add_argument("--seconds", type=float, default=30.0)
+parser.add_argument("--spawn-rand", type=float, default=0.0,
+                    help="Spawn x/y offset (m); yaw offset = 0.8 * this; 0 = deterministic")
+parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--trace", action="store_true")
+parser.add_argument("--dump-obs", action="store_true")
+parser.add_argument("--stock-actuators", action="store_true",
+                    help="Use DDT_Lab stock D1 actuators instead of matching the "
+                         "mjlab training model (wheels: 0.5u-0.5v instead of 0.5u-v)")
+AppLauncher.add_app_launcher_args(parser)
+args_cli, _ = parser.parse_known_args()
+
+app_launcher = AppLauncher(args_cli)
+simulation_app = app_launcher.app
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import gymnasium as gym  # noqa: E402
+import isaaclab.sim as sim_utils  # noqa: E402
+from isaaclab.terrains import TerrainImporterCfg  # noqa: E402
+from isaaclab.terrains.terrain_generator_cfg import TerrainGeneratorCfg  # noqa: E402
+from isaaclab.utils import configclass  # noqa: E402
+
+import ddt_lab.tasks  # noqa: F401  registers DDT tasks  # noqa: E402
+import ddt_lab.tasks.manager_based.locomotion.mdp as ddt_mdp  # noqa: E402
+
+from d1_actor import load_actor  # noqa: E402
+from d1_contract_isaac import (  # noqa: E402
+  D1History, LEG_JOINT_NAMES, WHEEL_JOINT_NAMES, leg_joint_indices, robot_pieces,
+)
+from d1_terrain_isaac import D1CourseSubTerrainCfg, reset_course_counter  # noqa: E402
+from terrain_d1 import STEP_HEIGHTS, spawn_height as d1_spawn_height  # noqa: E402
+
+
+def resolve_tread(checkpoint_path, override):
+  if override is not None:
+    return float(override)
+  ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+  cfg = ckpt.get("config") or {}
+  tread = cfg.get("stair_tread")
+  if tread is None:
+    tread = 0.30 if cfg.get("terrain_revision", 1) >= 4 else 0.45
+  return float(tread)
+
+
+@configclass
+class ContractActionsCfg:
+  """Our training action contract: [12 legs canonical][4 wheels canonical]."""
+  joint_pos: ddt_mdp.JointPositionActionCfg = ddt_mdp.JointPositionActionCfg(
+    asset_name="robot", joint_names=list(LEG_JOINT_NAMES),
+    scale={".*_hip_joint": 0.25, ".*_thigh_joint": 0.6, ".*_calf_joint": 0.8},
+    clip={".*": (-100.0, 100.0)}, use_default_offset=True, preserve_order=True)
+  wheel_vel: ddt_mdp.JointVelocityActionCfg = ddt_mdp.JointVelocityActionCfg(
+    asset_name="robot", joint_names=list(WHEEL_JOINT_NAMES),
+    scale=35.0, clip={".*": (-50.0, 50.0)}, use_default_offset=False,
+    preserve_order=True)
+
+
+def make_contract_actions(wheel_scale, wheel_clip):
+  """Build the contract action cfg with the given wheel scale/clip."""
+  wheel_joint_pos = ddt_mdp.JointPositionActionCfg(
+    asset_name="robot", joint_names=list(LEG_JOINT_NAMES),
+    scale={".*_hip_joint": 0.25, ".*_thigh_joint": 0.6, ".*_calf_joint": 0.8},
+    clip={".*": (-100.0, 100.0)}, use_default_offset=True, preserve_order=True)
+  wheel_vel = ddt_mdp.JointVelocityActionCfg(
+    asset_name="robot", joint_names=list(WHEEL_JOINT_NAMES),
+    scale=float(wheel_scale), clip={".*": (-float(wheel_clip), float(wheel_clip))},
+    use_default_offset=False, preserve_order=True)
+  return ContractActionsCfg(joint_pos=wheel_joint_pos, wheel_vel=wheel_vel)
+
+
+def build_env_cfg(args, tread):
+  spec = gym.spec(args.task)
+  entry = spec.kwargs["env_cfg_entry_point"]
+  cfg = entry() if callable(entry) else entry
+  cfg.scene.num_envs = int(args.num_envs)
+  cfg.sim.device = args.device if args.device is not None else "cuda:0"
+  if hasattr(cfg, "seed"):
+    cfg.seed = int(args.seed)
+
+  kind, level = args.terrain_kind, int(args.terrain_level)
+  # Robot starts at the same height as in MuJoCo training (0.46 m; down: +5h).
+  cfg.scene.robot.init_state.pos = (0.0, 0.0, float(d1_spawn_height(kind, level)))
+  # Remove the 0-8 ms actuator delay so the actuator matches the MuJoCo model.
+  legs_act = cfg.scene.robot.actuators.get("legs")
+  wheels_act = cfg.scene.robot.actuators.get("wheels")
+  if legs_act is not None and hasattr(legs_act, "min_delay"):
+    legs_act.min_delay = 0
+    legs_act.max_delay = 0
+
+  # mjlab training model (robot.xml + Builtin actuators):
+  #   legs : <position kp=60 kv=2> + joint damping 3.0 + frictionloss 0.589
+  #          -> kd_total 5.0, friction 0.589 (passive part folded into kd)
+  #   wheels: <velocity kv=0.5> + joint damping 0.5
+  #          -> tau = 0.5*u - 1.0*v
+  # DDT_Lab stock: legs kd=2.0/friction 0.15; wheels implicit damping=0.5
+  #          -> tau = 0.5*u - 0.5*v (twice as stiff at speed).
+  # For parity, wheels use implicit damping 1.0 with half-scaled target
+  # (scale 17.5, clip 25 == 0.5 * clip(35*a, 50)), giving the exact same torque law.
+  if args.stock_actuators:
+    wheel_scale, wheel_clip = 35.0, 50.0
+  else:
+    if legs_act is not None:
+      legs_act.damping = 5.0
+      legs_act.friction = 0.589
+    if wheels_act is not None:
+      wheels_act.damping = 1.0
+    wheel_scale, wheel_clip = 17.5, 25.0
+
+  # Action contract.
+  cfg.actions = make_contract_actions(wheel_scale, wheel_clip)
+
+  # Fixed body-frame command.
+  cmd = cfg.commands.base_velocity
+  cmd.ranges.lin_vel_x = (float(args.vx), float(args.vx))
+  cmd.ranges.lin_vel_y = (float(args.vy), float(args.vy))
+  cmd.ranges.ang_vel_z = (float(args.yaw), float(args.yaw))
+  cmd.ranges.heading = (0.0, 0.0)
+  cmd.rel_standing_envs = 0.0
+  cmd.rel_heading_envs = 0.0
+  cmd.heading_command = False
+  cmd.resampling_time_range = (1.0e9, 1.0e9)
+  cmd.debug_vis = False
+
+  # No reset during the rollout; judge success/lateral/fall in this script.
+  cfg.episode_length_s = 1.0e9
+  cfg.terminations.terrain_out_of_bounds = None
+  for name in ("terrain_levels", "command_levels_lin_vel", "command_levels_ang_vel"):
+    if hasattr(cfg.curriculum, name):
+      setattr(cfg.curriculum, name, None)
+
+  # Disable training randomisation; fix friction to 1.0 (mjlab combined ground/wheel).
+  ev = cfg.events
+  for name in ("base_external_force_torque", "randomize_actuator_gains",
+               "push_robot", "add_base_mass", "add_base_com", "add_base_inertia"):
+    if hasattr(ev, name):
+      setattr(ev, name, None)
+  if getattr(ev, "physics_material", None) is not None:
+    ev.physics_material.params["static_friction_range"] = (1.0, 1.0)
+    ev.physics_material.params["dynamic_friction_range"] = (1.0, 1.0)
+    ev.physics_material.params["restitution_range"] = (0.0, 0.0)
+  r = float(args.spawn_rand)
+  if r == 0.0:
+    x_range = y_range = yaw_range = (0.0, 0.0)
+  else:
+    x_range = y_range = (-r, r)
+    yaw_range = (-0.8 * r, 0.8 * r)
+  ev.reset_base.params["pose_range"] = {
+    "x": x_range, "y": y_range, "z": (0.0, 0.0),
+    "roll": (0.0, 0.0), "pitch": (0.0, 0.0), "yaw": yaw_range,
+  }
+  ev.reset_base.params["velocity_range"] = {
+    k: (0.0, 0.0) for k in ("x", "y", "z", "roll", "pitch", "yaw")}
+  ev.reset_robot_joints.params["position_range"] = (1.0, 1.0)
+  ev.reset_robot_joints.params["velocity_range"] = (0.0, 0.0)
+
+  # Not training: rewards are unused and reference the removed height scanner.
+  cfg.rewards = None
+  # Observations are not used by this script (built from robot.data), drop critic.
+  if hasattr(cfg.observations, "critic"):
+    cfg.observations.critic = None
+
+  # Terrain: plane for flat; exact D1 v7 course geometry for the other kinds.
+  if kind != "flat":
+    n = max(1, int(args.num_envs))
+    cfg.scene.terrain = TerrainImporterCfg(
+      prim_path="/World/ground",
+      terrain_type="generator",
+      terrain_generator=TerrainGeneratorCfg(
+        seed=int(args.seed), curriculum=False, size=(16.0, 16.0),
+        num_rows=1, num_cols=n,
+        difficulty_range=(level / 5.0, level / 5.0),
+        sub_terrains={"d1course": D1CourseSubTerrainCfg(
+          kind=kind, tread=float(tread), proportion=1.0)},
+        use_cache=False, color_scheme="none",
+      ),
+      max_init_terrain_level=0,
+      collision_group=-1,
+      physics_material=sim_utils.RigidBodyMaterialCfg(
+        friction_combine_mode="multiply", restitution_combine_mode="multiply",
+        static_friction=1.0, dynamic_friction=1.0),
+      debug_vis=False,
+    )
+    cfg.scene.height_scanner = None
+  return cfg
+
+
+def main():
+  tread = resolve_tread(args_cli.checkpoint, args_cli.tread)
+  kind, level = args_cli.terrain_kind, int(args_cli.terrain_level)
+  print(f"[INFO] checkpoint={args_cli.checkpoint} task={args_cli.task} "
+        f"terrain={kind} L{level} tread={tread} num_envs={args_cli.num_envs} "
+        f"cmd=({args_cli.vx},{args_cli.vy},{args_cli.yaw}) "
+        f"spawn_rand={args_cli.spawn_rand}", flush=True)
+
+  env_cfg = build_env_cfg(args_cli, tread)
+  reset_course_counter()
+  env = gym.make(args_cli.task, cfg=env_cfg)
+  base = env.unwrapped
+  device = base.device
+
+  robot = base.scene["robot"]
+  joint_names = list(robot.data.joint_names)
+  leg_indices = leg_joint_indices(joint_names)
+  print(f"[INFO] robot joints={joint_names}", flush=True)
+  print(f"[INFO] default leg joint pos="
+        f"{robot.data.default_joint_pos[0, leg_indices].detach().cpu().numpy().round(3).tolist()}",
+        flush=True)
+  print(f"[INFO] robot root mass sum="
+        f"{float(robot.root_physx_view.get_masses().sum()):.2f} kg", flush=True)
+
+  actor = load_actor(args_cli.checkpoint, device=device)
+  history = D1History(base.num_envs, device)
+
+  torch.manual_seed(args_cli.seed)
+  np.random.seed(args_cli.seed)
+  obs, _ = env.reset()
+  history.reset()
+
+  def policy_obs():
+    command = base.command_manager.get_command("base_velocity")
+    pieces = robot_pieces(robot, leg_indices, command)
+    return history.observe(*pieces)
+
+  obs_policy = policy_obs()
+  if args_cli.trace:
+    print(f"[TRACE] first obs shape={tuple(obs_policy.shape)} "
+          f"absmax={float(obs_policy.abs().max()):.3f}", flush=True)
+
+  dt = base.step_dt
+  max_steps = int(round(args_cli.seconds / dt))
+  num_envs = base.num_envs
+  outcomes = [None] * num_envs
+  outcome_step = [None] * num_envs
+  outcome_x = [None] * num_envs
+  vel_samples = []
+  tilt_limit = 1.2217304763960306    # 70 deg, same as MuJoCo/mjlab
+  started = time.monotonic()
+
+  with torch.inference_mode():
+    if args_cli.dump_obs:
+      o0 = policy_obs()[0].detach().cpu().numpy()
+      print(f"[DUMP] initial obs={o0.round(4).tolist()}", flush=True)
+      a0 = actor(policy_obs())[0].detach().cpu().numpy()
+      print(f"[DUMP] step0 action={a0.round(4).tolist()}", flush=True)
+    for i in range(max_steps):
+      action = actor(obs_policy)
+      if not torch.isfinite(action).all():
+        raise RuntimeError("Non-finite policy action")
+      if args_cli.dump_obs and i == 0:
+        print(f"[DUMP] first action={action[0].detach().cpu().numpy().round(4).tolist()}", flush=True)
+      history.set_action(action)
+      step_out = env.step(action)
+      if args_cli.dump_obs and i in (0, 1, 25, 100):
+        am = base.action_manager
+        print(f"[DUMP] i={i} cmd={base.command_manager.get_command('base_velocity')[0].tolist()} "
+              f"processed={am.get_term('joint_pos').processed_actions[0].tolist()} "
+              f"wheel_tgt={am.get_term('wheel_vel').processed_actions[0].tolist()} "
+              f"wheel_vel={robot.data.joint_vel[0, 12:].tolist()} "
+              f"joint_pos={robot.data.joint_pos[0, leg_indices].tolist()}", flush=True)
+      # step_out = (obs, reward, terminated, truncated, extras)
+      off = robot.data.root_pos_w - base.scene.env_origins
+      lin = robot.data.root_lin_vel_b
+      ang = robot.data.root_ang_vel_b
+      gz = robot.data.projected_gravity_b[:, 2]
+      if args_cli.trace and (i % 25 == 0 or i == max_steps - 1):
+        print(f"[TRACE] i={i:4d} t={i * dt:5.2f}s "
+              f"off=({float(off[0,0]):+.2f},{float(off[0,1]):+.2f}) "
+              f"z={float(off[0,2]):+.2f} lin=({float(lin[0,0]):+.2f},{float(lin[0,1]):+.2f}) "
+              f"wz={float(ang[0,2]):+.2f}", flush=True)
+      if kind == "flat":
+        vel_samples.append(torch.stack((lin[:, 0], lin[:, 1], ang[:, 2]), -1).detach().cpu())
+      else:
+        tilt = torch.acos((-gz).clamp(-1.0, 1.0))
+        x = off[:, 0]
+        y = off[:, 1]
+        done = (x > 5.4) | (x < -0.65) | (y.abs() > 2.7) | (tilt > tilt_limit)
+        for e in range(num_envs):
+          if outcomes[e] is None and bool(done[e]):
+            if bool(tilt[e] > tilt_limit):
+              outcomes[e] = "fall"
+            elif bool(y[e].abs() > 2.7):
+              outcomes[e] = "lateral"
+            elif bool(x[e] > 5.4):
+              outcomes[e] = "success"
+            else:
+              outcomes[e] = "back"
+            outcome_step[e] = i + 1
+            outcome_x[e] = float(off[e, 0])
+        if all(o is not None for o in outcomes):
+          break
+      obs_policy = policy_obs()
+
+  off = (robot.data.root_pos_w - base.scene.env_origins).detach().cpu().numpy()
+  summary = {
+    "engine": "isaaclab", "terrain": kind, "level": level, "tread": tread,
+    "num_envs": num_envs, "seconds": args_cli.seconds,
+    "cmd": [args_cli.vx, args_cli.vy, args_cli.yaw], "steps": i + 1,
+    "wall_s": round(time.monotonic() - started, 2),
+  }
+  if kind == "flat":
+    arr = torch.cat(vel_samples, 0).numpy()
+    skip_rows = 100 * num_envs            # skip 2 s like the mjlab 3-axis eval
+    if len(arr) > skip_rows + 20 * num_envs:
+      arr = arr[skip_rows:]
+    actual = arr.mean(0)
+    err = np.abs(arr - np.asarray(summary["cmd"], dtype=np.float32)).mean(0)
+    summary.update({
+      "actual_vx": round(float(actual[0]), 3), "actual_vy": round(float(actual[1]), 3),
+      "actual_wz": round(float(actual[2]), 3),
+      "err_vx": round(float(err[0]), 3), "err_vy": round(float(err[1]), 3),
+      "err_wz": round(float(err[2]), 3),
+    })
+  else:
+    for e in range(num_envs):
+      if outcomes[e] is None:
+        outcomes[e] = "timeout"
+        outcome_x[e] = float(off[e, 0])
+    res = outcomes
+    times = [outcome_step[e] * dt for e in range(num_envs) if res[e] == "success"]
+    summary.update({
+      "success": res.count("success"), "lateral": res.count("lateral"),
+      "back": res.count("back"), "fall": res.count("fall"),
+      "timeout": res.count("timeout"),
+      "mean_success_t": round(float(np.mean(times)), 2) if times else None,
+      "mean_x": round(float(np.mean(outcome_x)), 2),
+    })
+  print("ISAAC_RESULT " + json.dumps(summary, ensure_ascii=False), flush=True)
+  env.close()
+
+
+if __name__ == "__main__":
+  import traceback
+  rc = 0
+  try:
+    main()
+  except Exception:
+    traceback.print_exc()
+    sys.stdout.flush()
+    rc = 1
+  # simulation_app.close() can hang in render() under headless; stdout is flushed.
+  sys.stdout.flush()
+  os._exit(rc)
