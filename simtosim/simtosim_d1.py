@@ -32,7 +32,7 @@ from contract_d1 import (  # noqa: E402
 )
 from terrain_d1 import (  # noqa: E402
   BACK_LIMIT_X, COURSE_EXIT_X, GROUND_HALF_X, GROUND_HALF_Y, KINDS, LATERAL_LIMIT_Y,
-  STEP_HEIGHTS, course_boxes, spawn_height,
+  PATCH_SPACING, STEP_HEIGHTS, all_course_boxes, course_boxes, spawn_height,
 )
 
 ROBOT_XML = ROOT / "go2w_supermimic/robot/d1/model/robot.xml"
@@ -135,7 +135,8 @@ class D1Sim:
   """Closed-loop native MuJoCo rollout of the exported D1 ONNX actor."""
 
   def __init__(self, onnx=DEFAULT_ONNX, kind="flat", level=0, command=(0.0, 0.0, 0.0),
-               tread=None, seed=0, session=None, boxes=None):
+               tread=None, seed=0, session=None, boxes=None, all_terrains=False):
+    self.all_terrains = bool(all_terrains)
     self.onnx = Path(onnx)
     self.meta = json.loads(self.onnx.with_suffix(".json").read_text())
     config = self.meta.get("config") or {}
@@ -150,7 +151,13 @@ class D1Sim:
     self.kind, self.level, self.seed = kind, int(level), int(seed)
     self.command = np.asarray(command, dtype=np.float32)
     self.session = session
-    self.model = build_model(kind, self.level, self.tread, self.seed, boxes=boxes)
+    if self.all_terrains:
+      self.patch_xy = (KINDS.index(kind) * PATCH_SPACING, self.level * PATCH_SPACING)
+      self.model = build_model(kind, self.level, self.tread, self.seed,
+                               boxes=all_course_boxes(self.tread, self.seed))
+    else:
+      self.patch_xy = (0.0, 0.0)
+      self.model = build_model(kind, self.level, self.tread, self.seed, boxes=boxes)
     self.data = mujoco.MjData(self.model)
     leg_joint_ids = np.array([self.model.joint(n).id for n in LEG_JOINT_NAMES])
     wheel_joint_ids = np.array([self.model.joint(n).id for n in WHEEL_JOINT_NAMES])
@@ -169,10 +176,19 @@ class D1Sim:
       self.session = ort.InferenceSession(str(self.onnx), providers=["CPUExecutionProvider"])
     return self.session
 
+  def switch(self, kind, level):
+    """Change course without rebuilding the model (all-terrain viewer)."""
+    self.kind, self.level = kind, int(level)
+    if self.all_terrains:
+      self.patch_xy = (KINDS.index(kind) * PATCH_SPACING, self.level * PATCH_SPACING)
+    self.reset()
+
   def reset(self, x=0.0, y=0.0, yaw=0.0):
-    self.spawn_xy = (float(x), float(y))
+    bx, by = self.patch_xy
+    sx, sy = bx + float(x), by + float(y)
+    self.spawn_xy = (sx, sy)
     mujoco.mj_resetData(self.model, self.data)
-    self.data.qpos[0:3] = (float(x), float(y), spawn_height(self.kind, self.level))
+    self.data.qpos[0:3] = (sx, sy, spawn_height(self.kind, self.level))
     self.data.qpos[3:7] = (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2))
     self.data.qpos[self.qidx_leg] = DEFAULT_LEG_POSE
     self.data.qpos[self.qidx_wheel] = 0.0
@@ -511,8 +527,19 @@ def run_viewer(sim, args):
       while viewer.is_running() and not state["quit"]:
         t0 = time.monotonic()
         root.update()
-        if state["quit"] or req["scene"] is not None:
+        if state["quit"]:
           break
+        if req["scene"] is not None:
+          new_kind, new_level = req["scene"]
+          req["scene"] = None
+          if current.all_terrains:
+            current.switch(new_kind, new_level)
+            state["syncing"] = True
+            actual_var = build_panel(current, req, sliders)
+            state["syncing"] = False
+            print(f"Scene: {new_kind} L{new_level}", flush=True)
+          else:
+            break
         if limit and t0 - started >= limit:
           break
         if req["reset"]:
@@ -539,12 +566,12 @@ def run_viewer(sim, args):
                    f"wz {current.command[2]:+.2f} | Actual vx {avx:+.2f} vy {avy:+.2f} wz {awz:+.2f}")
         with viewer.lock():
           viewer.cam.lookat[:] = s["pos"]
-          if (line1, line2) != last_text:
-            viewer.set_texts([
-              (mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT, line1, None),
-              (mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_BOTTOMLEFT, line2, None),
-            ])
-            last_text = (line1, line2)
+        if (line1, line2) != last_text:
+          viewer.set_texts([
+            (mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT, line1, None),
+            (mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_BOTTOMLEFT, line2, None),
+          ])
+          last_text = (line1, line2)
         viewer.sync()
         next_t += CONTROL_DT
         if next_t < t0:
@@ -568,6 +595,9 @@ def run_viewer(sim, args):
 
 
 def main(argv=None):
+  import faulthandler
+  import signal
+  faulthandler.register(signal.SIGUSR1, all_threads=True)
   p = argparse.ArgumentParser(description=__doc__)
   p.add_argument("--onnx", type=Path, default=DEFAULT_ONNX)
   p.add_argument("--terrain-kind", choices=KINDS, default="flat")
@@ -589,7 +619,8 @@ def main(argv=None):
   p.add_argument("--no-stop", action="store_true", help="Keep running after course outcome")
   args = p.parse_args(argv)
   sim = D1Sim(args.onnx, args.terrain_kind, args.terrain_level,
-              (args.vx, args.vy, args.yaw), tread=args.tread, seed=args.seed)
+              (args.vx, args.vy, args.yaw), tread=args.tread, seed=args.seed,
+              all_terrains=args.viewer)
   if args.viewer:
     run_viewer(sim, args)
     return

@@ -125,3 +125,21 @@ def mjlab_rubble_boxes(level: int = 5, seed: int = 0, num_rows: int = 4, row: in
     rng.uniform(*difficulty_range)
     boxes = course_boxes("rubble", level, tread=tread, rng=rng)
   return boxes
+
+
+PATCH_SPACING = 24.0
+
+
+def all_course_boxes(tread: float = 0.30, seed: int = 0):
+  """All (kind, level) courses laid out on a grid, for instant scene switching.
+
+  Patch (kind_index, level) is centred at (kind_index*24, level*24).
+  """
+  boxes = []
+  for ki, kind in enumerate(KINDS):
+    for level in range(6):
+      ox, oy = ki * PATCH_SPACING, level * PATCH_SPACING
+      for b in course_boxes(kind, level, tread=tread, seed=seed):
+        x, y, z = b["pos"]
+        boxes.append({"pos": (x + ox, y + oy, z), "size": b["size"], "quat": b["quat"]})
+  return boxes
