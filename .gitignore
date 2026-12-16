@@ -4,3 +4,5 @@ logs/
 checkpoints/
 *.mp4
 *.pt
+
+simtosim/outputs/
