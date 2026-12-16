@@ -79,7 +79,17 @@ def build_model(kind="flat", level=0, tread=0.30, seed=0, boxes=None):
                   kv="0.5", ctrllimited="false",
                   forcelimited="true", forcerange="-12 12")
 
-  # Lighting / visuals for offscreen rendering.
+  # Classic MuJoCo look: gradient skybox + checker floor + default headlight.
+  asset = tree.find("asset")
+  if asset is None:
+    asset = ET.SubElement(root, "asset")
+  ET.SubElement(asset, "texture", type="skybox", builtin="gradient",
+                rgb1="0.3 0.5 0.7", rgb2="0 0 0", width="512", height="3072")
+  ET.SubElement(asset, "texture", type="2d", builtin="checker",
+                rgb1="0.2 0.3 0.4", rgb2="0.1 0.2 0.3", width="512", height="512",
+                name="groundplane", mark="edge", markrgb="0.8 0.8 0.8")
+  ET.SubElement(asset, "material", name="groundplane", texture="groundplane",
+                texrepeat="1 1", texuniform="true", reflectance="0.2")
   visual = tree.find("visual")
   if visual is None:
     visual = ET.SubElement(root, "visual")
@@ -88,18 +98,18 @@ def build_model(kind="flat", level=0, tread=0.30, seed=0, boxes=None):
     offscreen = ET.SubElement(visual, "global")
   offscreen.set("offwidth", "1600")
   offscreen.set("offheight", "1200")
-  ET.SubElement(visual, "headlight", ambient=".25 .25 .25", diffuse=".5 .5 .5",
-                specular=".1 .1 .1")
+  ET.SubElement(visual, "headlight", ambient=".3 .3 .3", diffuse=".6 .6 .6",
+                specular=".2 .2 .2")
+  ET.SubElement(visual, "map", znear="0.01", zfar="50")
   world = tree.find("worldbody")
   ET.SubElement(world, "light", name="scene_sun", directional="true", pos="0 0 8",
                 dir="-.3 -.4 -1", ambient=".15 .15 .15", diffuse=".45 .45 .45",
                 specular=".1 .1 .1", castshadow="false")
 
-  # Ground + course (exact D1 v7 geometry, muJoCo default terrain friction).
-  ET.SubElement(world, "geom", name="ground", type="box", pos="0 0 -0.1",
-                size=f"{GROUND_HALF_X} {GROUND_HALF_Y} 0.1",
-                friction=TERRAIN_FRICTION, condim="3", priority="0",
-                contype="1", conaffinity="1", rgba=".42 .46 .42 1")
+  # Classic checker floor + course (exact D1 v7 geometry, default terrain friction).
+  ET.SubElement(world, "geom", name="floor", type="plane", pos="0 0 0",
+                size="0 0 0.05", material="groundplane", friction=TERRAIN_FRICTION,
+                condim="3", priority="0", contype="1", conaffinity="1")
   for i, box in enumerate(course_boxes(kind, level, tread=tread, seed=seed) if boxes is None else boxes):
     x, y, z = box["pos"]
     a, b, c = box["size"]
@@ -108,7 +118,7 @@ def build_model(kind="flat", level=0, tread=0.30, seed=0, boxes=None):
                   pos=f"{x} {y} {z}", size=f"{a / 2} {b / 2} {c / 2}",
                   quat=f"{w} {qx} {qy} {qz}", friction=TERRAIN_FRICTION,
                   condim="3", priority="0", contype="1", conaffinity="1",
-                  rgba=".48 .48 .42 1")
+                  rgba=".75 .75 .75 1")
 
   model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
   model.opt.timestep = PHYSICS_DT
@@ -366,18 +376,19 @@ def run_viewer(sim, args):
              font=("DejaVu Sans", 12, "bold")).pack(anchor="w", pady=(0, 6))
     tf = tk.Frame(panel, bg=bg); tf.pack(fill="x")
     for i, kind in enumerate(kinds):
+      opts = {"bg": "#338ced", "fg": "#191919"} if kind == current.kind else {}
       tk.Button(tf, text=kind, width=7, takefocus=0,
-                command=lambda k=kind: req.__setitem__("scene", (k, state["current"].level))
-                ).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
+                command=lambda k=kind: req.__setitem__("scene", (k, state["current"].level)),
+                **opts).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
     for c in range(3):
       tf.columnconfigure(c, weight=1)
     lf = tk.Frame(panel, bg=bg); lf.pack(fill="x", pady=(6, 4))
-    def change_level(delta):
-      lvl = max(0, min(5, state["current"].level + delta))
-      req["scene"] = (state["current"].kind, lvl)
-    tk.Button(lf, text="level -", takefocus=0, command=lambda: change_level(-1)).pack(side="left")
-    tk.Label(lf, text="  0..5  ", bg=bg, fg=fg).pack(side="left", expand=True)
-    tk.Button(lf, text="level +", takefocus=0, command=lambda: change_level(1)).pack(side="right")
+    tk.Label(lf, text="level", bg=bg, fg=fg).pack(side="left")
+    for lv in range(6):
+      opts = {"bg": "#338ced", "fg": "#191919"} if lv == current.level else {}
+      tk.Button(lf, text=str(lv), width=2, takefocus=0,
+                command=lambda l=lv: req.__setitem__("scene", (state["current"].kind, l)),
+                **opts).pack(side="left", padx=1)
     def make_scale(name, idx, lo, hi):
       row = tk.Frame(panel, bg=bg); row.pack(fill="x", pady=1)
       tk.Label(row, text=name, width=3, bg=bg, fg=fg).pack(side="left")
@@ -467,7 +478,9 @@ def run_viewer(sim, args):
         req["scene"] = (cur.kind, min(5, cur.level + 1))
 
     sliders = {}
+    state["syncing"] = True
     build_panel(current, req, sliders)
+    state["syncing"] = False
     def _stop_key(_event):
       stop_robot()
       return "break"
