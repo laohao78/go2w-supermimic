@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -50,6 +51,10 @@ parser.add_argument("--spawn-rand", type=float, default=0.0,
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--trace", action="store_true")
 parser.add_argument("--dump-obs", action="store_true")
+parser.add_argument("--follow-cam", action="store_true",
+                    help="Move the GUI viewport camera behind env 0 (use without --headless)")
+parser.add_argument("--loop", action="store_true",
+                    help="After all envs finish, reset and run again (with --seconds 0 until window closes)")
 parser.add_argument("--stock-actuators", action="store_true",
                     help="Use DDT_Lab stock D1 actuators instead of matching the "
                          "mjlab training model (wheels: 0.5u-0.5v instead of 0.5u-v)")
@@ -274,7 +279,10 @@ def main():
           f"absmax={float(obs_policy.abs().max()):.3f}", flush=True)
 
   dt = base.step_dt
-  max_steps = int(round(args_cli.seconds / dt))
+  if args_cli.seconds and args_cli.seconds > 0:
+    max_steps = int(round(args_cli.seconds / dt))
+  else:
+    max_steps = 10**9
   num_envs = base.num_envs
   outcomes = [None] * num_envs
   outcome_step = [None] * num_envs
@@ -283,7 +291,19 @@ def main():
   tilt_limit = 1.2217304763960306    # 70 deg, same as MuJoCo/mjlab
   started = time.monotonic()
 
+  def follow_camera():
+    p = robot.data.root_pos_w[0].detach().cpu().numpy()
+    q = robot.data.root_quat_w[0].detach().cpu().numpy()
+    yaw = math.atan2(2 * (q[0] * q[3] + q[1] * q[2]),
+                     1 - 2 * (q[2] ** 2 + q[3] ** 2))
+    hx, hy = math.cos(yaw), math.sin(yaw)
+    eye = (float(p[0] - 2.8 * hx), float(p[1] - 2.8 * hy), float(p[2] + 1.1))
+    target = (float(p[0] + 0.8 * hx), float(p[1] + 0.8 * hy), float(p[2] + 0.1))
+    base.sim.set_camera_view(eye, target)
+
   with torch.inference_mode():
+    if args_cli.follow_cam:
+      follow_camera()
     if args_cli.dump_obs:
       o0 = policy_obs()[0].detach().cpu().numpy()
       print(f"[DUMP] initial obs={o0.round(4).tolist()}", flush=True)
@@ -334,8 +354,20 @@ def main():
             outcome_step[e] = i + 1
             outcome_x[e] = float(off[e, 0])
         if all(o is not None for o in outcomes):
+          if args_cli.loop:
+            env.reset()
+            history.reset()
+            outcomes = [None] * num_envs
+            outcome_step = [None] * num_envs
+            outcome_x = [None] * num_envs
+            obs_policy = policy_obs()
+            continue
           break
+      if args_cli.follow_cam:
+        follow_camera()
       obs_policy = policy_obs()
+      if args_cli.loop and not simulation_app.is_running():
+        break
 
   off = (robot.data.root_pos_w - base.scene.env_origins).detach().cpu().numpy()
   summary = {
