@@ -292,9 +292,42 @@ cd /root/gpufree-data/go2w-supermimic
   ```
   日志：`simtosim/outputs/isaac/np3o_suite.log`。
 
-### 8.7 未做 / 下一步
+### 8.7 原生 Isaac Lab rough 地形 A/B（NP3O 自己的训练地形）
 
-- 真机 / `ddt_ros2_control` 部署 wrapper（57×10 或我们把 SuperMimic 映射到 57×10/scale 35）。
+之前 §8.6 是在我们的 D1 v7 赛道上测的；这里用 NP3O 任务自带的
+`ROUGH_TERRAINS_CFG`（Isaac Lab 原生 rough 地形：pyramid stairs / inverted stairs /
+random grid boxes / random rough / slopes），两边同一份地形网格（`--terrain-kind rough
+--rough-max-difficulty X`）：`curriculum=True`、5 行 × `num_envs` 列、`seed=0`、
+env 从第 0 行起步朝 +x 行走，30 s 内走完第 0 行并进入第 1 行；`init z=0.60`
+（DDT_Lab 原生 D1 spawn）；10 envs、30 s、cmd 0.4/0/0、出生扰动 ±0.1；其余协议同 §8.6。
+
+| 工况（10 envs，30 s，cmd 0.4） | SuperMimic model_60000 | NP3O rough_5500 |
+|---|---|---|
+| rough 难度 0–0.2：存活/摔倒 | 10/10 / 0 | 10/10 / 0 |
+| rough 0–0.2：实际 vx/vy/wz | 0.305 / 0.001 / −0.005 | 0.379 / 0.004 / −0.007 |
+| rough 0–0.2：误差 vx/vy/wz | 0.118 / 0.028 / 0.051 | **0.033 / 0.019 / 0.031** |
+| rough 0–0.2：mean_x | 9.01 m | 10.97 m |
+| rough 难度 0–1：存活/摔倒 | 10/10 / 0 | 10/10 / 0 |
+| rough 0–1：实际 vx/vy/wz | 0.352 / 0.004 / −0.005 | 0.380 / 0.005 / −0.008 |
+| rough 0–1：误差 vx/vy/wz | 0.098 / 0.036 / 0.068 | **0.037 / 0.023 / 0.037** |
+| rough 0–1：mean_x | 9.93 m | 10.90 m |
+
+结论：在 Isaac Lab 原生 rough 地形上两边都全程不摔（10/10），但 NP3O 的
+速度跟踪明显更好（vx 误差 0.03–0.04 vs 0.10–0.12，前进距离多 ~1–2 m），符合它
+就是在 rough 地形 + 速度跟踪奖励上训练出来的；SuperMimic 也能稳定通过但跟踪偏慢。
+
+相关视频（chase cam 960×720@50fps，30 s / 1500 帧，经典 Shingles 地面 +
+绿/蓝速度箭头）：
+- `simtosim/outputs/native_rough_np3o.mp4`
+- `simtosim/outputs/native_rough_supermimic.mp4`
+
+复现（例）：
+```bash
+/workspace/isaaclab/isaaclab.sh -p simtosim/isaaclab/eval_isaac_np3o.py \
+  --headless --task DDT-Velocity-Rough-D1-NP3O-Play-v0 --terrain-kind rough \
+  --rough-max-difficulty 1.0 --vx 0.4 --seconds 30 --num_envs 10 --spawn-rand 0.1 --seed 0
+# SuperMimic 同一地形：把脚本换成 eval_isaac_d1.py（--task DDT-Velocity-Flat-D1-Play-v0）
+```
 
 ### 8.8 交互式可视化（本地窗口 + Tk 控制面板）
 
@@ -335,3 +368,7 @@ cd /root/gpufree-data/go2w-supermimic
 同工况原生 MuJoCo 视频（`simtosim_d1.py --video`，已修正为后方 chase cam）：
 `simtosim/outputs/up_L5_0.6_mujoco.mp4`（610 帧，success 12.2 s）；
 Isaac Lab：`simtosim/outputs/up_L5_0.6_isaaclab.mp4`（600 帧，success 12.0 s）。
+
+### 8.9 未做 / 下一步
+
+- 真机 / `ddt_ros2_control` 部署 wrapper（57×10 或我们把 SuperMimic 映射到 57×10/scale 35）。

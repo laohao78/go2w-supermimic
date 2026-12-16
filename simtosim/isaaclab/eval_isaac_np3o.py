@@ -27,12 +27,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import sys
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+CLASSIC_ASSETS = ROOT / "simtosim/outputs/isaac/classic_assets"
 CLASSIC_ASSETS = ROOT / "simtosim/outputs/isaac/classic_assets"
 for p in (str(HERE), str(HERE.parent)):
   if p not in sys.path:
@@ -48,7 +51,14 @@ parser.add_argument("--policy", type=str,
                     default="/root/gpufree-data/DDT_Lab/deploy/"
                             "D1_Rough_2026-11-14_13-57-54/exported/policy.pt")
 parser.add_argument("--terrain-kind", type=str, default="flat",
-                    choices=("flat", "up", "down", "platform", "slope", "rubble"))
+                    choices=("flat", "up", "down", "platform", "slope", "rubble", "rough"))
+parser.add_argument("--rough-max-difficulty", type=float, default=0.2,
+                    help="Native Isaac Lab ROUGH_TERRAINS_CFG difficulty range (0, max)")
+parser.add_argument("--video", type=str, default=None,
+                    help="Write a chase-cam mp4 (use with --headless --enable_cameras)")
+parser.add_argument("--video-width", type=int, default=960)
+parser.add_argument("--video-height", type=int, default=720)
+parser.add_argument("--video-fps", type=int, default=50)
 parser.add_argument("--terrain-level", type=int, default=0, choices=range(6))
 parser.add_argument("--tread", type=float, default=0.30)
 parser.add_argument("--vx", type=float, default=0.0)
@@ -69,6 +79,7 @@ import torch  # noqa: E402
 import gymnasium as gym  # noqa: E402
 import isaaclab.sim as sim_utils  # noqa: E402
 from isaaclab.terrains import TerrainImporterCfg  # noqa: E402
+from isaaclab.terrains.config.rough import ROUGH_TERRAINS_CFG  # noqa: E402
 from isaaclab.terrains.terrain_generator_cfg import TerrainGeneratorCfg  # noqa: E402
 
 import ddt_lab.tasks  # noqa: F401,E402  registers DDT tasks
@@ -86,7 +97,18 @@ def build_env_cfg(args):
     cfg.seed = int(args.seed)
 
   kind, level = args.terrain_kind, int(args.terrain_level)
-  cfg.scene.robot.init_state.pos = (0.0, 0.0, float(d1_spawn_height(kind, level)))
+  # Classic Isaac Lab look for GUI/video runs (local Shingles_01 asset).
+  look = ((not getattr(args, "headless", False))
+          or bool(getattr(args, "video", None)))
+  shingles_mdl = CLASSIC_ASSETS / "Shingles_01.mdl"
+  if look and shingles_mdl.exists():
+    classic_visual = sim_utils.MdlFileCfg(mdl_path=str(shingles_mdl), project_uvw=True)
+  elif look:
+    classic_visual = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.35, 0.35, 0.35), roughness=0.6)
+  else:
+    classic_visual = None
+  spawn_z = 0.60 if kind == "rough" else float(d1_spawn_height(kind, level))
+  cfg.scene.robot.init_state.pos = (0.0, 0.0, spawn_z)
   # No actuator delay, matching eval_isaac_d1.py's protocol.
   legs_act = cfg.scene.robot.actuators.get("legs")
   if legs_act is not None and hasattr(legs_act, "min_delay"):
@@ -103,7 +125,7 @@ def build_env_cfg(args):
   cmd.rel_heading_envs = 0.0
   cmd.heading_command = False
   cmd.resampling_time_range = (1.0e9, 1.0e9)
-  cmd.debug_vis = False
+  cmd.debug_vis = bool(look)        # green = command xy, blue = actual xy (GUI/video)
 
   # No automatic reset during the rollout.
   cfg.episode_length_s = 1.0e9
@@ -150,8 +172,26 @@ def build_env_cfg(args):
   if hasattr(cfg.scene, "contact_forces"):
     cfg.scene.contact_forces = None
 
-  # Same course geometry as eval_isaac_d1.py.
-  if kind != "flat":
+  # Terrain: flat plane, native Isaac Lab rough terrain, or our D1 v7 courses.
+  if kind == "rough":
+    n = max(1, int(args.num_envs))
+    cfg.scene.terrain = TerrainImporterCfg(
+      prim_path="/World/ground",
+      terrain_type="generator",
+      terrain_generator=ROUGH_TERRAINS_CFG.replace(
+        seed=int(args.seed), curriculum=True, use_cache=False,
+        num_rows=5, num_cols=n,
+        difficulty_range=(0.0, float(args.rough_max_difficulty)),
+      ),
+      max_init_terrain_level=0,
+      collision_group=-1,
+      physics_material=sim_utils.RigidBodyMaterialCfg(
+        friction_combine_mode="multiply", restitution_combine_mode="multiply",
+        static_friction=1.0, dynamic_friction=1.0),
+      visual_material=classic_visual,
+      debug_vis=False,
+    )
+  elif kind != "flat":
     n = max(1, int(args.num_envs))
     cfg.scene.terrain = TerrainImporterCfg(
       prim_path="/World/ground",
@@ -169,11 +209,15 @@ def build_env_cfg(args):
       physics_material=sim_utils.RigidBodyMaterialCfg(
         friction_combine_mode="multiply", restitution_combine_mode="multiply",
         static_friction=1.0, dynamic_friction=1.0),
+      visual_material=classic_visual,
       debug_vis=False,
     )
   else:
     cfg.scene.terrain.terrain_type = "plane"
     cfg.scene.terrain.terrain_generator = None
+    if look:
+      cfg.scene.terrain.visual_material = sim_utils.PreviewSurfaceCfg(
+        diffuse_color=(0.75, 0.75, 0.75), roughness=0.6)
   return cfg
 
 
@@ -216,6 +260,50 @@ def main():
 
   dt = base.step_dt
   max_steps = int(round(args_cli.seconds / dt))
+  cam_sensor = None
+  ffmpeg_proc = None
+  video_frames = 0
+  if args_cli.video:
+    if not getattr(args_cli, "enable_cameras", False):
+      raise RuntimeError("--video requires --enable_cameras")
+    from isaaclab.sensors.camera import Camera, CameraCfg
+    import subprocess
+    cam_sensor = Camera(CameraCfg(
+      prim_path="/World/chase_camera",
+      update_period=0.0,
+      height=int(args_cli.video_height), width=int(args_cli.video_width),
+      data_types=["rgb"],
+      spawn=sim_utils.PinholeCameraCfg(
+        focal_length=18.0, focus_distance=400.0,
+        horizontal_aperture=20.955, clipping_range=(0.05, 200.0)),
+    ))
+    if not cam_sensor.is_initialized:
+      cam_sensor._initialize_callback(None)
+    video_path = Path(args_cli.video)
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_proc = subprocess.Popen(
+      ["ffmpeg", "-y", "-loglevel", "error",
+       "-f", "rawvideo", "-pix_fmt", "rgb24",
+       "-s", f"{int(args_cli.video_width)}x{int(args_cli.video_height)}",
+       "-r", str(int(args_cli.video_fps)), "-i", "-",
+       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+       str(video_path)],
+      stdin=subprocess.PIPE)
+
+  def set_video_camera():
+    p = robot.data.root_pos_w[0].detach().cpu().numpy()
+    q = robot.data.root_quat_w[0].detach().cpu().numpy()
+    yaw = math.atan2(2 * (q[0] * q[3] + q[1] * q[2]),
+                     1 - 2 * (q[2] ** 2 + q[3] ** 2))
+    elev = math.radians(25.0)
+    d = 3.2
+    eye = (float(p[0] - d * math.cos(elev) * math.cos(yaw)),
+           float(p[1] - d * math.cos(elev) * math.sin(yaw)),
+           float(p[2] + d * math.sin(elev)))
+    target = (float(p[0]), float(p[1]), float(p[2] + 0.1))
+    cam_sensor.set_world_poses_from_view(
+      torch.tensor([eye], device=device, dtype=torch.float32),
+      torch.tensor([target], device=device, dtype=torch.float32))
   outcomes = [None] * num_envs
   outcome_step = [None] * num_envs
   outcome_x = [None] * num_envs
@@ -228,12 +316,19 @@ def main():
       action = policy(current, hist_buf)
       if not torch.isfinite(action).all():
         raise RuntimeError("Non-finite NP3O policy action")
+      if cam_sensor is not None:
+        set_video_camera()
       out = env.step(action)
       obs_pol = out[0]["policy"]
       prev_current = current
       current = obs_pol[:, -1, :]
       hist_buf = torch.cat((hist_buf[:, 1:, :], prev_current.unsqueeze(1)), dim=1)
       step_idx = step + 1
+      if cam_sensor is not None:
+        cam_sensor.update(dt=float(dt))
+        frame = cam_sensor.data.output["rgb"][0, ..., :3].detach().cpu().numpy()
+        ffmpeg_proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+        video_frames += 1
 
       off = robot.data.root_pos_w - base.scene.env_origins
       lin = robot.data.root_lin_vel_b
@@ -244,9 +339,16 @@ def main():
               f"off=({float(off[0,0]):+.2f},{float(off[0,1]):+.2f}) "
               f"z={float(off[0,2]):+.2f} lin=({float(lin[0,0]):+.2f},{float(lin[0,1]):+.2f}) "
               f"wz={float(ang[0,2]):+.2f}", flush=True)
-      if kind == "flat":
+      if kind in ("flat", "rough"):
         vel_samples.append(
           torch.stack((lin[:, 0], lin[:, 1], ang[:, 2]), -1).detach().cpu())
+        if kind == "rough":
+          tilt = torch.acos((-gz).clamp(-1.0, 1.0))
+          for e in range(num_envs):
+            if outcomes[e] is None and bool(tilt[e] > tilt_limit):
+              outcomes[e] = "fall"
+              outcome_step[e] = step_idx
+              outcome_x[e] = float(off[e, 0])
       else:
         tilt = torch.acos((-gz).clamp(-1.0, 1.0))
         x = off[:, 0]
@@ -275,7 +377,7 @@ def main():
     "cmd": [args_cli.vx, args_cli.vy, args_cli.yaw],
     "steps": step_idx, "wall_s": round(time.monotonic() - started, 2),
   }
-  if kind == "flat":
+  if kind in ("flat", "rough"):
     arr = torch.cat(vel_samples, 0).numpy()
     skip_rows = 100 * num_envs
     if len(arr) > skip_rows + 20 * num_envs:
@@ -288,6 +390,16 @@ def main():
       "err_vx": round(float(err[0]), 3), "err_vy": round(float(err[1]), 3),
       "err_wz": round(float(err[2]), 3),
     })
+    if kind == "rough":
+      fall_n = outcomes.count("fall")
+      fall_times = [outcome_step[e] * dt for e in range(num_envs)
+                    if outcomes[e] == "fall"]
+      summary.update({
+        "rough_max_difficulty": float(args_cli.rough_max_difficulty),
+        "survived": num_envs - fall_n, "fall": fall_n,
+        "mean_fall_t": round(float(np.mean(fall_times)), 2) if fall_times else None,
+        "mean_x": round(float(off[:, 0].mean()), 2),
+      })
   else:
     for e in range(num_envs):
       if outcomes[e] is None:
@@ -302,12 +414,16 @@ def main():
       "mean_success_t": round(float(np.mean(times)), 2) if times else None,
       "mean_x": round(float(np.mean(outcome_x)), 2),
     })
+  if ffmpeg_proc is not None:
+    ffmpeg_proc.stdin.close()
+    ffmpeg_proc.wait()
+    summary["video"] = str(args_cli.video)
+    summary["frames"] = video_frames
   print("ISAAC_RESULT " + json.dumps(summary, ensure_ascii=False), flush=True)
   env.close()
 
 
 if __name__ == "__main__":
-  import os
   import traceback
   rc = 0
   try:

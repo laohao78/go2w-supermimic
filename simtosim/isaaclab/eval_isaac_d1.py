@@ -39,7 +39,9 @@ parser.add_argument("--num_envs", type=int, default=1)
 parser.add_argument("--checkpoint", type=str,
                     default=str(ROOT / "logs/d1_v7_tread30_probe/model_60000.pt"))
 parser.add_argument("--terrain-kind", type=str, default="flat",
-                    choices=("flat", "up", "down", "platform", "slope", "rubble"))
+                    choices=("flat", "up", "down", "platform", "slope", "rubble", "rough"))
+parser.add_argument("--rough-max-difficulty", type=float, default=0.2,
+                    help="Native Isaac Lab ROUGH_TERRAINS_CFG difficulty range (0, max)")
 parser.add_argument("--terrain-level", type=int, default=0, choices=range(6))
 parser.add_argument("--tread", type=float, default=None,
                     help="Stair tread override; default from checkpoint config")
@@ -79,6 +81,7 @@ import gymnasium as gym  # noqa: E402
 import isaaclab.sim as sim_utils  # noqa: E402
 from isaaclab.assets import AssetBaseCfg  # noqa: E402
 from isaaclab.terrains import TerrainImporterCfg  # noqa: E402
+from isaaclab.terrains.config.rough import ROUGH_TERRAINS_CFG  # noqa: E402
 from isaaclab.terrains.terrain_generator_cfg import TerrainGeneratorCfg  # noqa: E402
 from isaaclab.utils import configclass  # noqa: E402
 
@@ -153,7 +156,8 @@ def build_env_cfg(args, tread):
   else:
     classic_visual = None
   # Robot starts at the same height as in MuJoCo training (0.46 m; down: +5h).
-  cfg.scene.robot.init_state.pos = (0.0, 0.0, float(d1_spawn_height(kind, level)))
+  spawn_z = 0.60 if kind == "rough" else float(d1_spawn_height(kind, level))
+  cfg.scene.robot.init_state.pos = (0.0, 0.0, spawn_z)
   # Remove the 0-8 ms actuator delay so the actuator matches the MuJoCo model.
   legs_act = cfg.scene.robot.actuators.get("legs")
   wheels_act = cfg.scene.robot.actuators.get("wheels")
@@ -236,23 +240,57 @@ def build_env_cfg(args, tread):
   # Terrain: plane for flat; exact D1 v7 course geometry for the other kinds.
   # Interactive mode builds all 6 x 6 patches (rows = level, cols = KINDS) in
   # one world and teleports the robot between them.
-  if kind != "flat" or args.interactive:
-    if args.interactive:
-      num_rows, num_cols, sub_kind = 6, 6, "all"
-      diff_range = (0.0, 1.0)
-    else:
-      n = max(1, int(args.num_envs))
-      num_rows, num_cols, sub_kind = 1, n, kind
-      diff_range = (level / 5.0, level / 5.0)
+  if args.interactive:
     cfg.scene.terrain = TerrainImporterCfg(
       prim_path="/World/ground",
       terrain_type="generator",
       terrain_generator=TerrainGeneratorCfg(
         seed=int(args.seed), curriculum=False, size=(16.0, 16.0),
-        num_rows=num_rows, num_cols=num_cols,
-        difficulty_range=diff_range,
+        num_rows=6, num_cols=6,
+        difficulty_range=(0.0, 1.0),
         sub_terrains={"d1course": D1CourseSubTerrainCfg(
-          kind=sub_kind, tread=float(tread), proportion=1.0)},
+          kind="all", tread=float(tread), proportion=1.0)},
+        use_cache=False, color_scheme="none",
+      ),
+      max_init_terrain_level=0,
+      collision_group=-1,
+      physics_material=sim_utils.RigidBodyMaterialCfg(
+        friction_combine_mode="multiply", restitution_combine_mode="multiply",
+        static_friction=1.0, dynamic_friction=1.0),
+      visual_material=classic_visual,
+      debug_vis=False,
+    )
+    cfg.scene.height_scanner = None
+  elif kind == "rough":
+    n = max(1, int(args.num_envs))
+    cfg.scene.terrain = TerrainImporterCfg(
+      prim_path="/World/ground",
+      terrain_type="generator",
+      terrain_generator=ROUGH_TERRAINS_CFG.replace(
+        seed=int(args.seed), curriculum=True, use_cache=False,
+        num_rows=5, num_cols=n,
+        difficulty_range=(0.0, float(args.rough_max_difficulty)),
+      ),
+      max_init_terrain_level=0,
+      collision_group=-1,
+      physics_material=sim_utils.RigidBodyMaterialCfg(
+        friction_combine_mode="multiply", restitution_combine_mode="multiply",
+        static_friction=1.0, dynamic_friction=1.0),
+      visual_material=classic_visual,
+      debug_vis=False,
+    )
+    cfg.scene.height_scanner = None
+  elif kind != "flat":
+    n = max(1, int(args.num_envs))
+    cfg.scene.terrain = TerrainImporterCfg(
+      prim_path="/World/ground",
+      terrain_type="generator",
+      terrain_generator=TerrainGeneratorCfg(
+        seed=int(args.seed), curriculum=False, size=(16.0, 16.0),
+        num_rows=1, num_cols=n,
+        difficulty_range=(level / 5.0, level / 5.0),
+        sub_terrains={"d1course": D1CourseSubTerrainCfg(
+          kind=kind, tread=float(tread), proportion=1.0)},
         use_cache=False, color_scheme="none",
       ),
       max_init_terrain_level=0,
@@ -553,8 +591,15 @@ def main():
               f"off=({float(off[0,0]):+.2f},{float(off[0,1]):+.2f}) "
               f"z={float(off[0,2]):+.2f} lin=({float(lin[0,0]):+.2f},{float(lin[0,1]):+.2f}) "
               f"wz={float(ang[0,2]):+.2f}", flush=True)
-      if not interactive and kind == "flat":
+      if not interactive and kind in ("flat", "rough"):
         vel_samples.append(torch.stack((lin[:, 0], lin[:, 1], ang[:, 2]), -1).detach().cpu())
+        if kind == "rough":
+          tilt = torch.acos((-gz).clamp(-1.0, 1.0))
+          for e in range(num_envs):
+            if outcomes[e] is None and bool(tilt[e] > tilt_limit):
+              outcomes[e] = "fall"
+              outcome_step[e] = step
+              outcome_x[e] = float(off[e, 0])
       else:
         tilt = torch.acos((-gz).clamp(-1.0, 1.0))
         x = off[:, 0]
@@ -602,7 +647,7 @@ def main():
     "cmd": [round(float(v), 3) for v in cmd_buf[0].detach().cpu().numpy()],
     "steps": step, "wall_s": round(time.monotonic() - started, 2),
   }
-  if kind == "flat" and not interactive:
+  if kind in ("flat", "rough") and not interactive:
     arr = torch.cat(vel_samples, 0).numpy()
     skip_rows = 100 * num_envs            # skip 2 s like the mjlab 3-axis eval
     if len(arr) > skip_rows + 20 * num_envs:
@@ -615,6 +660,16 @@ def main():
       "err_vx": round(float(err[0]), 3), "err_vy": round(float(err[1]), 3),
       "err_wz": round(float(err[2]), 3),
     })
+    if kind == "rough":
+      fall_n = outcomes.count("fall")
+      fall_times = [outcome_step[e] * dt for e in range(num_envs)
+                    if outcomes[e] == "fall"]
+      summary.update({
+        "rough_max_difficulty": float(args_cli.rough_max_difficulty),
+        "survived": num_envs - fall_n, "fall": fall_n,
+        "mean_fall_t": round(float(np.mean(fall_times)), 2) if fall_times else None,
+        "mean_x": round(float(off[:, 0].mean()), 2),
+      })
   else:
     for e in range(num_envs):
       if outcomes[e] is None:
