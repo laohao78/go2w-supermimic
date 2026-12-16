@@ -14,7 +14,10 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-os.environ.setdefault("MUJOCO_GL", "egl")
+if "--viewer" in sys.argv:
+  os.environ.setdefault("MUJOCO_GL", "glfw")
+else:
+  os.environ.setdefault("MUJOCO_GL", "egl")
 
 import mujoco
 import numpy as np
@@ -318,6 +321,206 @@ def run_episode(sim, seconds=30.0, video=None, width=960, height=720, fps=50,
   return summary
 
 
+def run_viewer(sim, args):
+  """Interactive native MuJoCo window plus a Tk mouse control panel."""
+  from mujoco import viewer as mjviewer
+  import tkinter as tk
+  kinds = list(KINDS)
+  K_1 = 49
+  K_RESET, K_PAUSE = 82, 32
+  K_MINUS, K_EQUAL = 45, 61
+  K_LBRACKET, K_RBRACKET = 91, 93
+  AXES = {84: ("vx", 0, -1.0, 1.5), 89: ("vy", 1, -0.6, 0.6), 85: ("wz", 2, -1.5, 1.5)}
+  K_ESCAPE, K_ENTER, K_KP_ENTER, K_BACKSPACE = 256, 257, 335, 259
+  K_PERIOD, K_KP_DECIMAL = 46, 330
+  limit = args.seconds if args.seconds and args.seconds > 0 else 0.0
+  state = {"current": sim, "syncing": False, "quit": False}
+  root = tk.Tk()
+  root.title("D1 simtosim control")
+  root.geometry("+1260+60")
+  root.configure(bg="#191919")
+  root.attributes("-topmost", True)
+
+  def on_close():
+    state["quit"] = True
+    return "break"
+  root.protocol("WM_DELETE_WINDOW", on_close)
+
+  def build_panel(current, req, sliders):
+    for widget in root.winfo_children():
+      widget.destroy()
+    bg, fg = "#191919", "#efefef"
+    panel = tk.Frame(root, bg=bg, padx=10, pady=8)
+    panel.pack(fill="both", expand=True)
+    tk.Label(panel, text=f"Scene: {current.kind}  L{current.level}", bg=bg, fg=fg,
+             font=("DejaVu Sans", 12, "bold")).pack(anchor="w", pady=(0, 6))
+    tf = tk.Frame(panel, bg=bg); tf.pack(fill="x")
+    for i, kind in enumerate(kinds):
+      tk.Button(tf, text=kind, width=7,
+                command=lambda k=kind: req.__setitem__("scene", (k, state["current"].level))
+                ).grid(row=i // 3, column=i % 3, padx=2, pady=2, sticky="ew")
+    for c in range(3):
+      tf.columnconfigure(c, weight=1)
+    lf = tk.Frame(panel, bg=bg); lf.pack(fill="x", pady=(6, 4))
+    def change_level(delta):
+      lvl = max(0, min(5, state["current"].level + delta))
+      req["scene"] = (state["current"].kind, lvl)
+    tk.Button(lf, text="level -", command=lambda: change_level(-1)).pack(side="left")
+    tk.Label(lf, text="  0..5  ", bg=bg, fg=fg).pack(side="left", expand=True)
+    tk.Button(lf, text="level +", command=lambda: change_level(1)).pack(side="right")
+    def make_scale(name, idx, lo, hi):
+      row = tk.Frame(panel, bg=bg); row.pack(fill="x", pady=1)
+      tk.Label(row, text=name, width=3, bg=bg, fg=fg).pack(side="left")
+      var = tk.DoubleVar(value=float(state["current"].command[idx]))
+      def changed(value, idx=idx):
+        if not state["syncing"]:
+          state["current"].command[idx] = float(value)
+      tk.Scale(row, from_=lo, to=hi, resolution=0.01, orient="horizontal",
+               variable=var, bg=bg, fg=fg, troughcolor="#404040",
+               highlightthickness=0, length=230, command=changed
+               ).pack(side="left", fill="x", expand=True)
+      sliders[idx] = var
+    make_scale("vx", 0, -1.0, 1.5)
+    make_scale("vy", 1, -0.6, 0.6)
+    make_scale("wz", 2, -1.5, 1.5)
+    pf = tk.Frame(panel, bg=bg); pf.pack(fill="x", pady=(6, 4))
+    tk.Label(pf, text="vx preset", bg=bg, fg=fg).pack(side="left")
+    def set_vx(value):
+      state["current"].command[0] = float(value)
+      state["syncing"] = True
+      sliders[0].set(float(value))
+      state["syncing"] = False
+    for speed in (0.2, 0.3, 0.4, 0.5, 0.6):
+      tk.Button(pf, text=f"{speed:.1f}", width=4,
+                command=lambda s=speed: set_vx(s)).pack(side="left", padx=1)
+    af = tk.Frame(panel, bg=bg); af.pack(fill="x", pady=(6, 0))
+    tk.Button(af, text="Pause / Resume",
+              command=lambda: req.__setitem__("paused", not req["paused"])
+              ).pack(side="left", fill="x", expand=True)
+    tk.Button(af, text="Reset", command=lambda: req.__setitem__("reset", True)
+              ).pack(side="left", fill="x", expand=True)
+    tk.Button(af, text="Quit", command=lambda: state.__setitem__("quit", True)
+              ).pack(side="left", fill="x", expand=True)
+
+  while not state["quit"]:
+    current = state["current"]
+    req = {"reset": False, "paused": False, "scene": None}
+    text_in = {"mode": False, "name": None, "axis": 0, "lo": 0.0, "hi": 1.5, "buf": ""}
+
+    def commit_input():
+      buf = text_in["buf"]
+      text_in["mode"] = False
+      try:
+        value = float(buf)
+      except ValueError:
+        return
+      cur = state["current"]
+      cur.command[text_in["axis"]] = float(np.clip(value, text_in["lo"], text_in["hi"]))
+      print(f"Command {text_in['name']} = {cur.command[text_in['axis']]:.2f}", flush=True)
+
+    def key_callback(keycode):
+      cur = state["current"]
+      if text_in["mode"]:
+        if keycode == K_ESCAPE:
+          text_in["mode"] = False
+        elif keycode in (K_ENTER, K_KP_ENTER):
+          commit_input()
+        elif keycode == K_BACKSPACE:
+          text_in["buf"] = text_in["buf"][:-1]
+        elif 48 <= keycode <= 57 and len(text_in["buf"]) < 6:
+          text_in["buf"] += chr(keycode)
+        elif 320 <= keycode <= 329 and len(text_in["buf"]) < 6:
+          text_in["buf"] += chr(keycode - 320)
+        elif keycode in (K_PERIOD, K_KP_DECIMAL) and "." not in text_in["buf"]:
+          text_in["buf"] += "."
+        return
+      if keycode in AXES:
+        name, axis, lo, hi = AXES[keycode]
+        text_in.update(mode=True, name=name, axis=axis, lo=lo, hi=hi, buf="")
+      elif keycode == K_RESET:
+        req["reset"] = True
+      elif keycode == K_PAUSE:
+        req["paused"] = not req["paused"]
+      elif keycode == K_MINUS:
+        cur.command[0] = max(-1.0, round(float(cur.command[0]) - 0.1, 2))
+      elif keycode == K_EQUAL:
+        cur.command[0] = min(1.5, round(float(cur.command[0]) + 0.1, 2))
+      elif K_1 <= keycode < K_1 + len(kinds):
+        req["scene"] = (kinds[keycode - K_1], cur.level)
+      elif keycode == K_LBRACKET:
+        req["scene"] = (cur.kind, max(0, cur.level - 1))
+      elif keycode == K_RBRACKET:
+        req["scene"] = (cur.kind, min(5, cur.level + 1))
+
+    sliders = {}
+    build_panel(current, req, sliders)
+    started = time.monotonic()
+    last_text = None
+    with mjviewer.launch_passive(current.model, current.data, key_callback=key_callback) as viewer:
+      with viewer.lock():
+        viewer.cam.azimuth = 0.0
+        viewer.cam.elevation = -15.0
+        viewer.cam.distance = 3.2
+        viewer.cam.lookat[:] = current.data.qpos[:3]
+      print(f"Viewer ready: {current.kind} L{current.level} "
+            f"cmd vx={current.command[0]:.2f} vy={current.command[1]:.2f} wz={current.command[2]:.2f} | "
+            "use the control panel; mouse drag/scroll in the 3D window", flush=True)
+      next_t = time.monotonic()
+      while viewer.is_running() and not state["quit"]:
+        t0 = time.monotonic()
+        root.update()
+        if state["quit"]:
+          break
+        if limit and t0 - started >= limit:
+          break
+        if req["reset"]:
+          req["reset"] = False
+          current.reset()
+        if not req["paused"]:
+          current.act()
+        if not state["syncing"]:
+          for idx, var in sliders.items():
+            if abs(float(var.get()) - float(current.command[idx])) > 0.004:
+              state["syncing"] = True
+              var.set(float(current.command[idx]))
+              state["syncing"] = False
+        s = current.state()
+        line1 = f"D1 native MuJoCo | {current.kind} L{current.level}"
+        if text_in["mode"]:
+          line2 = f"Input {text_in['name']}: {text_in['buf']}_   Enter=apply  Esc=cancel"
+        else:
+          line2 = (f"vx {current.command[0]:+.2f}  vy {current.command[1]:+.2f}  "
+                   f"wz {current.command[2]:+.2f}")
+        with viewer.lock():
+          viewer.cam.lookat[:] = s["pos"]
+          if (line1, line2) != last_text:
+            viewer.set_texts([
+              (mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT, line1, None),
+              (mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_BOTTOMLEFT, line2, None),
+            ])
+            last_text = (line1, line2)
+        viewer.sync()
+        next_t += CONTROL_DT
+        if next_t < t0:
+          next_t = t0 + CONTROL_DT
+        time.sleep(max(0.0, next_t - time.monotonic()))
+    if state["quit"]:
+      break
+    if req["scene"] is not None:
+      new_kind, new_level = req["scene"]
+      print(f"Scene: {new_kind} L{new_level}", flush=True)
+      cmd = tuple(float(v) for v in current.command)
+      state["current"] = D1Sim(current.onnx, new_kind, new_level, cmd,
+                               tread=current.tread, seed=current.seed)
+      continue
+    break
+  try:
+    root.destroy()
+  except Exception:
+    pass
+  os._exit(0)
+
+
 def main(argv=None):
   p = argparse.ArgumentParser(description=__doc__)
   p.add_argument("--onnx", type=Path, default=DEFAULT_ONNX)
@@ -326,7 +529,8 @@ def main(argv=None):
   p.add_argument("--vx", type=float, default=0.4)
   p.add_argument("--vy", type=float, default=0.0)
   p.add_argument("--yaw", type=float, default=0.0)
-  p.add_argument("--seconds", type=float, default=30.0)
+  p.add_argument("--seconds", type=float, default=None,
+                 help="Episode seconds (default 30; 0 = unlimited in --viewer)")
   p.add_argument("--steps", type=int, default=0, help="Override seconds with control steps")
   p.add_argument("--seed", type=int, default=0)
   p.add_argument("--tread", type=float, default=None)
@@ -335,12 +539,18 @@ def main(argv=None):
   p.add_argument("--height", type=int, default=720)
   p.add_argument("--fps", type=int, default=50)
   p.add_argument("--headless", action="store_true")
+  p.add_argument("--viewer", action="store_true", help="Interactive native MuJoCo window")
   p.add_argument("--no-stop", action="store_true", help="Keep running after course outcome")
   args = p.parse_args(argv)
-  if args.steps > 0:
-    args.seconds = args.steps * CONTROL_DT
   sim = D1Sim(args.onnx, args.terrain_kind, args.terrain_level,
               (args.vx, args.vy, args.yaw), tread=args.tread, seed=args.seed)
+  if args.viewer:
+    run_viewer(sim, args)
+    return
+  if args.steps > 0:
+    args.seconds = args.steps * CONTROL_DT
+  if args.seconds is None:
+    args.seconds = 30.0
   started = time.monotonic()
   summary = run_episode(sim, args.seconds, video=args.video, width=args.width,
                         height=args.height, fps=args.fps,
