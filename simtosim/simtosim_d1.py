@@ -118,7 +118,7 @@ def build_model(kind="flat", level=0, tread=0.30, seed=0, boxes=None):
                   pos=f"{x} {y} {z}", size=f"{a / 2} {b / 2} {c / 2}",
                   quat=f"{w} {qx} {qy} {qz}", friction=TERRAIN_FRICTION,
                   condim="3", priority="0", contype="1", conaffinity="1",
-                  rgba=".75 .75 .75 1")
+                  rgba=".5 .5 .5 1")
 
   model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
   model.opt.timestep = PHYSICS_DT
@@ -302,8 +302,8 @@ def run_episode(sim, seconds=30.0, video=None, width=960, height=720, fps=50,
         if chase:
           cam.lookat[:] = s["pos"]
           cam.azimuth = (math.degrees(s["heading"]) + 180.0) % 360.0
-          cam.elevation = -12.0
-          cam.distance = 3.2
+          cam.elevation = -30.0
+          cam.distance = 3.4
         renderer.update_scene(sim.data, camera=cam)
         frame = renderer.render()
         if font is not None:
